@@ -48,6 +48,16 @@ if (Number(process.versions.node.split('.')[0]) >= 18) {
 process.stdout.write(JSON.stringify(result));
 `
 
+func (a *App) cachedCaptchaRuntimeStatus(parent context.Context, options shared.M) shared.M {
+	key := shared.JSON([]any{options["node_path"], options["jsdom_path"], options["playwright_path"], options["browser_path"], options["browser_backend"], options["browser_headless"], options["browser_display"]})
+	return a.captchaRuntimeCache.load(key, func() (shared.M, bool) {
+		result := a.captchaRuntimeStatus(parent, options)
+		node := shared.Obj(result["node"])
+		// Canceled or failed probe processes must remain retryable.
+		return result, parent.Err() == nil && (!shared.Truth(node["installed"]) || node["version"] != nil)
+	})
+}
+
 func (a *App) captchaRuntimeStatus(parent context.Context, options shared.M) shared.M {
 	modulePath := a.captchaModulePath(shared.Str(options["jsdom_path"]))
 	jsdomPath := filepath.Join(modulePath, "node_modules", "jsdom")
@@ -138,6 +148,8 @@ func (a *App) installClaimBrowser(parent context.Context, options shared.M, down
 		return nil, fmt.Errorf("浏览器运行时正在安装")
 	}
 	defer a.claimBrowser.installMu.Unlock()
+	// Clear even after a partial installation; dependencies may have changed.
+	defer a.captchaRuntimeCache.reset()
 	ctx, cancel := a.operationContext(parent, 10*time.Minute)
 	defer cancel()
 	status := a.captchaRuntimeStatus(ctx, options)

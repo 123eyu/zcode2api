@@ -15,6 +15,19 @@ const claimDiscoveryAccountTimeout = 10 * time.Second
 
 const dailyClaimCandidateRecoveryVersion = 2
 
+func (a *App) cachedDailyClaimAccount(account shared.M) shared.M {
+	result := shared.M{"account_id": account["id"], "label": account["label"], "plans": []any{}, "stale": true}
+	plans, err := a.pendingDailyClaimPlans(account, nil)
+	if err != nil {
+		result["error"] = "已保存卡片读取失败"
+		return result
+	}
+	result["plans"] = plans
+	saved := shared.Obj(a.setting("daily_claim_candidates:"+shared.Str(account["id"]), nil))
+	result["checked_at"] = shared.Integer(saved["checked_at"])
+	return result
+}
+
 func (a *App) discoverClaimAccount(ctx context.Context, account shared.M, dailyOnly bool) shared.M {
 	ctx, cancel := context.WithTimeout(ctx, claimDiscoveryAccountTimeout)
 	defer cancel()
@@ -169,7 +182,14 @@ func (a *App) pendingDailyClaimPlans(account shared.M, fresh []any) ([]any, erro
 		retained = append(retained, candidates[planID])
 		result = append(result, candidates[planID]["plan"])
 	}
-	if err := a.setSetting(key, shared.M{"scope": scope, "plans": retained, "recovery_version": dailyClaimCandidateRecoveryVersion}); err != nil {
+	checkedAt := int64(0)
+	if saved["scope"] == scope {
+		checkedAt = shared.Integer(saved["checked_at"])
+	}
+	if fresh != nil {
+		checkedAt = now
+	}
+	if err := a.setSetting(key, shared.M{"scope": scope, "plans": retained, "recovery_version": dailyClaimCandidateRecoveryVersion, "checked_at": checkedAt}); err != nil {
 		return nil, err
 	}
 	// A fresh actionable entry can be shown even without an expiry, but it

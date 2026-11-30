@@ -143,6 +143,18 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		cfg := a.config("host", "poll_interval_sec")
 		return shared.M{"web_port": a.webPort, "gateway_port": a.gatewayPort, "host": cfg["host"], "app_version": wire.ZCodeVersion(), "version": a.version, "inference_driver": settings.InferenceDriver, "backend": "go", "poll_interval_sec": cfg["poll_interval_sec"], "account_operation_concurrency": shared.AccountOperationConcurrency}, 200, nil
 	case "GET /api/accounts":
+		if r.URL.Query().Get("view") == "claims" {
+			rows, err := storage.QueryContext(ctx, a.db, "SELECT * FROM accounts ORDER BY created_at,id")
+			if err != nil {
+				return wrap(nil, err)
+			}
+			accounts := make([]any, 0, len(rows))
+			for _, value := range rows {
+				account := shared.Obj(value)
+				accounts = append(accounts, shared.M{"id": account["id"], "label": account["label"], "platform_name": a.cachedPlatformName(account)})
+			}
+			return accounts, 200, nil
+		}
 		if r.URL.Query().Get("view") == "groups" {
 			return wrap(storage.Query(a.db, "SELECT id,label,customer_id,family,group_id,status FROM accounts ORDER BY created_at,id"))
 		}
@@ -235,7 +247,8 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		result["groups"], result["default_chain"] = groups, defaultGroupChain(groups)
 		return result, 200, nil
 	case "GET /api/claims/discover":
-		return wrap(a.discover(ctx, r.URL.Query().Get("account_id"), r.URL.Query().Get("scope") == "daily"))
+		query := r.URL.Query()
+		return wrap(a.discover(ctx, query.Get("account_id"), query.Get("scope") == "daily", query.Get("cached_only") == "1"))
 	case "GET /api/claims/verification":
 		query := r.URL.Query()
 		return wrap(a.claimVerification(ctx, query.Get("account_id"), query.Get("plan_id"), query.Get("config_only") == "1"))
@@ -346,7 +359,7 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		if install {
 			return wrap(a.installClaimBrowser(ctx, options, downloadBrowser))
 		}
-		return a.captchaRuntimeStatus(ctx, options), 200, nil
+		return a.cachedCaptchaRuntimeStatus(ctx, options), 200, nil
 	case "GET /api/settings/proxy/mihomo":
 		if r.URL.Query().Has("path") {
 			path := r.URL.Query().Get("path")

@@ -92,6 +92,8 @@ type App struct {
 	proxyHealthOnce       sync.Once
 	proxyHealthReschedule chan struct{}
 	mihomoInstallMu       sync.Mutex
+	captchaRuntimeCache   dependencyStatusCache
+	mihomoStatusCache     dependencyStatusCache
 	updates               updateManager
 }
 

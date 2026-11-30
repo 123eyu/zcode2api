@@ -158,7 +158,7 @@ func (a *App) incentives(ctx context.Context, r shared.M) (shared.M, error) {
 	return shared.M{"active": shared.Str(shared.Obj(d["gameplay"])["status"]) == "online", "ends_at": shared.Obj(d["gameplay"])["ends_at"], "tasks": tasks, "rewards": rewards}, nil
 }
 
-func (a *App) discover(ctx context.Context, id string, dailyOnly bool) (shared.M, error) {
+func (a *App) discover(ctx context.Context, id string, dailyOnly, cachedOnly bool) (shared.M, error) {
 	ctx = context.WithValue(ctx, manualClaimContextKey{}, true)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -182,15 +182,24 @@ func (a *App) discover(ctx context.Context, id string, dailyOnly bool) (shared.M
 	previews := make([]any, len(accounts))
 	shared.ParallelFor(len(accounts), shared.AccountOperationConcurrency, func(index int) {
 		// Keep account order and explicit errors for canceled or timed-out rows.
+		if dailyOnly && cachedOnly {
+			previews[index] = a.cachedDailyClaimAccount(accounts[index])
+			return
+		}
 		previews[index] = a.discoverClaimAccount(ctx, accounts[index], dailyOnly)
 	})
 	failed := 0
+	checkedAt := int64(0)
 	for _, preview := range previews {
 		if shared.Truth(shared.Obj(preview)["error"]) {
 			failed++
 		}
+		checkedAt = max(checkedAt, shared.Integer(shared.Obj(preview)["checked_at"]))
 	}
-	return shared.M{"previews": previews, "checked": len(accounts), "failed": failed, "complete": failed == 0, "checked_at": shared.NowMS()}, nil
+	if !cachedOnly || !dailyOnly {
+		checkedAt = shared.NowMS()
+	}
+	return shared.M{"previews": previews, "checked": len(accounts), "failed": failed, "complete": failed == 0, "checked_at": checkedAt, "cached": dailyOnly && cachedOnly}, nil
 }
 
 func dailyFreePlans(plans []any) []any {

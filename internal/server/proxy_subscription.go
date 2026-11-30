@@ -278,9 +278,11 @@ func (a *App) mihomoStatus() shared.M {
 }
 
 func (a *App) mihomoStatusForPath(configured string) shared.M {
-	_, supported := routing.LookupMihomoAsset(runtime.GOOS + "/" + runtime.GOARCH)
-	binary, err := a.resolveMihomo(configured)
-	return shared.M{"installed": err == nil, "path": binary, "managed": binary == a.managedMihomoPath(), "version": routing.MihomoVersion, "platform": runtime.GOOS + "/" + runtime.GOARCH, "supported": supported}
+	return a.mihomoStatusCache.load(configured, func() (shared.M, bool) {
+		_, supported := routing.LookupMihomoAsset(runtime.GOOS + "/" + runtime.GOARCH)
+		binary, err := a.resolveMihomo(configured)
+		return shared.M{"installed": err == nil, "path": binary, "managed": binary == a.managedMihomoPath(), "version": routing.MihomoVersion, "platform": runtime.GOOS + "/" + runtime.GOARCH, "supported": supported}, true
+	})
 }
 
 func (a *App) installMihomo(parent context.Context) (shared.M, error) {
@@ -292,6 +294,7 @@ func (a *App) installMihomo(parent context.Context) (shared.M, error) {
 		return nil, fmt.Errorf("Mihomo 正在安装，请稍后检查安装状态")
 	}
 	defer a.mihomoInstallMu.Unlock()
+	defer a.mihomoStatusCache.reset()
 	ctx, cancel := a.operationContext(parent, 3*time.Minute)
 	defer cancel()
 	transport := http.DefaultTransport.(*http.Transport).Clone()

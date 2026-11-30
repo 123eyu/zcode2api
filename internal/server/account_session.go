@@ -215,6 +215,37 @@ func (a *App) refreshLoginProfile(ctx context.Context, r shared.M, tokens map[st
 	return profile
 }
 
+// Read only completed profile lookups and persisted identity fields. Opening
+// the claims page must not start an upstream request just to display a name.
+func (a *App) cachedPlatformName(r shared.M) any {
+	a.mu.Lock()
+	cached := a.profiles[shared.Str(r["id"])]
+	if cached != nil && cached.Key == profileCacheKey(r) {
+		select {
+		case <-cached.Done:
+			name := cached.Name
+			a.mu.Unlock()
+			if name != nil {
+				return name
+			}
+		default:
+			a.mu.Unlock()
+		}
+	} else {
+		a.mu.Unlock()
+	}
+	tokens := a.accountTokens(r)
+	if name := profileName(shared.Obj(shared.Parse(tokens["provider_user_info"], nil))); name != nil {
+		return name
+	}
+	for _, key := range []string{"business_token", "web_jwt", "zcode_jwt"} {
+		if name := profileName(accountdata.JwtPayload(tokens[key])); name != nil {
+			return name
+		}
+	}
+	return nil
+}
+
 func (a *App) platformName(ctx context.Context, r shared.M) any {
 	id := shared.Str(r["id"])
 	key := profileCacheKey(r)

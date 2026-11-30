@@ -479,7 +479,7 @@ function pageClaims(main) {
     pager.innerHTML = pages > 1 ? `<button type="button" data-claim-page="-1" aria-label="上一页可领取账号" ${page === 1 ? 'disabled' : ''}>‹</button><span>${page} / ${pages}</span><button type="button" data-claim-page="1" aria-label="下一页可领取账号" ${page === pages ? 'disabled' : ''}>›</button>` : '';
     syncBusy();
   }
-  async function load() {
+  async function load(refresh = false) {
     if (!active() || loading || batchRunning || pendingClaims.size || scheduleSaving) return;
     loadController?.abort();
     const controller = new AbortController();
@@ -501,9 +501,9 @@ function pageClaims(main) {
     const validPreviousPlans = preview => claimablePlans(preview).filter(plan => Number(plan.ends_at) * 1000 > Date.now());
     discoveryError = '';
     loading = true; syncBusy(); content.setAttribute('aria-busy', 'true');
-    $('#claims-update', main).textContent = '正在查询…';
+    $('#claims-update', main).textContent = refresh ? '正在查询…' : '正在读取已保存结果…';
     // Account names and schedule settings must not delay card discovery.
-    void request('/api/accounts').then(result => {
+    void request(refresh ? '/api/accounts' : '/api/accounts?view=claims').then(result => {
       if (!current()) return;
       if (!Array.isArray(result)) throw new Error('账号信息返回格式无效');
       accounts = result; accountsError = ''; paint();
@@ -519,7 +519,7 @@ function pageClaims(main) {
       scheduleError = errorMessage(error); paintSchedule(); syncBusy();
     });
     try {
-      const discovery = await request('/api/claims/discover?scope=daily', 35000);
+      const discovery = await request('/api/claims/discover?scope=daily' + (refresh ? '' : '&cached_only=1'), 35000);
       if (!current()) return;
       if (!Array.isArray(discovery.previews)) throw new Error('查询结果不完整，请刷新重试');
       const previous = new Map(previews.map(preview => [preview.account_id, preview]));
@@ -531,8 +531,10 @@ function pageClaims(main) {
         return { ...preview, plans, stale: plans.length > 0 };
       });
       const failed = previews.filter(preview => preview.error).length;
-      const time = new Date(discovery.checked_at || Date.now()).toLocaleTimeString('zh-CN', { hour12: false });
-      $('#claims-update', main).textContent = failed && failed === previews.length ? '查询未完成' : `${failed ? '部分更新' : '更新于'} ${time}`;
+      const time = discovery.checked_at ? new Date(discovery.checked_at).toLocaleTimeString('zh-CN', { hour12: false }) : '';
+      $('#claims-update', main).textContent = failed && failed === previews.length ? '查询未完成'
+        : discovery.cached ? time ? `上次更新 ${time}` : '未刷新 · 点击刷新查询'
+        : `${failed ? '部分更新' : '更新于'} ${time}`;
     } catch (error) {
       if (current()) {
         discoveryError = errorMessage(error);
@@ -681,7 +683,7 @@ function pageClaims(main) {
       pumpClaims();
     }
   }
-  $('#claims-refresh', main).addEventListener('click', load);
+  $('#claims-refresh', main).addEventListener('click', () => load(true));
   $('#claims-schedule', main).addEventListener('change', async event => {
     if (!schedule || scheduleSaving || batchRunning || pendingClaims.size) return;
     const enabled = event.target.checked;
