@@ -28,7 +28,7 @@ func (a *App) preview(ctx context.Context, r shared.M, dailyOnly bool) (shared.M
 	if dailyOnly {
 		preview, err := a.marketingPreview(ctx, r)
 		if err == nil {
-			preview["plans"], err = a.pendingDailyClaimPlans(r, dailyFreePlans(shared.Arr(preview["plans"])))
+			preview["plans"] = dailyFreePlans(shared.Arr(preview["plans"]))
 		}
 		return preview, err
 	}
@@ -122,6 +122,24 @@ func (a *App) marketingPreview(ctx context.Context, r shared.M) (shared.M, error
 			plans = append(plans, plan)
 		}
 	}
+	// Every marketing query can consume an impression, including a full
+	// preview. Persist daily deliveries here so no discovery path loses them.
+	daily := dailyFreePlans(plans)
+	pending, err := a.pendingDailyClaimPlans(r, daily)
+	if err != nil {
+		return nil, err
+	}
+	dailyIDs := map[string]bool{}
+	for _, value := range daily {
+		dailyIDs[shared.Str(shared.Obj(value)["plan_id"])] = true
+	}
+	other := []any{}
+	for _, value := range plans {
+		if !dailyIDs[shared.Str(shared.Obj(value)["plan_id"])] {
+			other = append(other, value)
+		}
+	}
+	plans = append(other, pending...)
 	return shared.M{"plans": plans}, nil
 }
 

@@ -13,7 +13,7 @@ import (
 
 const claimDiscoveryAccountTimeout = 10 * time.Second
 
-const dailyClaimCandidateRecoveryVersion = 2
+const dailyClaimCandidateRecoveryVersion = 3
 
 func (a *App) cachedDailyClaimAccount(account shared.M) shared.M {
 	result := shared.M{"account_id": account["id"], "label": account["label"], "plans": []any{}, "stale": true}
@@ -100,26 +100,31 @@ func (a *App) pendingDailyClaimPlans(account shared.M, fresh []any) ([]any, erro
 	if saved["scope"] == scope {
 		for _, value := range shared.Arr(saved["plans"]) {
 			entry := shared.Obj(value)
-			if shared.Integer(entry["expires_at"]) > now {
-				candidates[shared.Str(shared.Obj(entry["plan"])["plan_id"])] = entry
+			plan := shared.Obj(entry["plan"])
+			end := shared.Integer(accountdata.SecondsMS(plan["ends_at"]))
+			if end > now {
+				entry["expires_at"] = end
+				candidates[shared.Str(plan["plan_id"])] = entry
 			}
 		}
 	}
-	add := func(plan shared.M, seen int64) {
+	add := func(plan shared.M) {
 		end := shared.Integer(accountdata.SecondsMS(plan["ends_at"]))
 		if end <= now {
 			return // Never retain a delivery with unknown or expired validity.
 		}
-		candidates[shared.Str(plan["plan_id"])] = shared.M{"plan": plan, "expires_at": min(end, seen+(24*time.Hour).Milliseconds())}
+		// Keep the advertised candidate until its expiry; the claim endpoint
+		// still decides eligibility when the account submits a request.
+		candidates[shared.Str(plan["plan_id"])] = shared.M{"plan": plan, "expires_at": end}
 	}
 	for _, value := range fresh {
-		add(shared.Obj(value), now)
+		add(shared.Obj(value))
 	}
 	if (saved["scope"] == nil || saved["scope"] == scope) && shared.Integer(saved["recovery_version"]) < dailyClaimCandidateRecoveryVersion {
 		// Upgrade recovery: old versions discarded delivery metadata, but a
-		// scheduled verification failure proves this account had that entry.
+		// manual or scheduled verification failure identifies a prior candidate.
 		// Recover only those IDs; another account's plan alone is insufficient.
-		attempts, err := storage.Query(a.db, "SELECT plan_id,MAX(ts) seen_at FROM claim_log WHERE account_id=? AND trigger='scheduled' AND ok=0 AND ts>=? AND code IN ('3012','upstream_risk_blocked','F001','captcha_risk_blocked','captcha_interaction_required','captcha_verification_failed','captcha_runtime_error','captcha_timeout','captcha_expired','claim_request_failed') GROUP BY plan_id", id, cutoff)
+		attempts, err := storage.Query(a.db, "SELECT DISTINCT plan_id FROM claim_log WHERE account_id=? AND ok=0 AND ts>=? AND code IN ('3012','upstream_risk_blocked','F001','captcha_risk_blocked','captcha_interaction_required','captcha_verification_failed','captcha_runtime_error','captcha_timeout','captcha_expired','claim_request_failed')", id, cutoff)
 		if err != nil {
 			return nil, err
 		}
@@ -141,7 +146,7 @@ func (a *App) pendingDailyClaimPlans(account shared.M, fresh []any) ([]any, erro
 				attempt := shared.Obj(value)
 				planID := shared.Str(attempt["plan_id"])
 				if candidates[planID] == nil && catalog[planID] != nil {
-					add(catalog[planID], shared.Integer(attempt["seen_at"]))
+					add(catalog[planID])
 				}
 			}
 		}

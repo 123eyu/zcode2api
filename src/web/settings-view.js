@@ -405,7 +405,7 @@ async function pageSettings(main, read) {
     browserInstall.disabled = true; btnLoading(browserInstall, true); browserInstall.textContent = '安装中…';
     runtimeFields.browser.textContent = installBrowser ? '正在安装 Chromium…' : '正在安装 Playwright 驱动…';
     try {
-      const response = await api('/api/settings/captcha/browser/install', { method: 'POST', body: { ...paths, install_browser: installBrowser } });
+      const response = await api('/api/settings/captcha/browser/install', { method: 'POST', body: { ...paths, install_browser: installBrowser }, timeout: 660000 });
       if (response.ok === false) throw new Error(response.error || '安装失败');
       if (form.isConnected) toast(response.browser_ready ? '安装完成' : '驱动已装，请配置浏览器', 'ok');
     } catch (error) { if (form.isConnected) toast(error.message, 'err'); }
@@ -505,7 +505,7 @@ async function pageSettings(main, read) {
     mihomoButton.disabled = true; btnLoading(mihomoButton, true); mihomoNote.textContent = '正在下载并校验 Mihomo…';
     let installed = false, note = '';
     try {
-      const response = await api('/api/settings/proxy/mihomo/install', { method: 'POST', body: {} });
+      const response = await api('/api/settings/proxy/mihomo/install', { method: 'POST', body: {}, timeout: 240000 });
       if (response.ok === false || !response.path) throw new Error(response.error || '安装失败');
       installed = true;
       if (!form.isConnected) return;

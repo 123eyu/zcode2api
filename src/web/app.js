@@ -73,6 +73,7 @@ const TOKEN_KEY = 'z2a_token';
 let TOKEN = localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY) || '';
 saveToken(TOKEN);
 let RUNTIME = null;
+let bootController = null;
 let currentPage = 'dashboard';
 let keySecretDialog = null;
 const UI = globalThis.Z2AUI;
@@ -97,25 +98,46 @@ window.addEventListener('storage', event => {
   else showLogin();
 });
 
-async function api(path, { token = TOKEN, body, method = 'GET', reauthenticate = true, ...options } = {}) {
+async function api(path, { token = TOKEN, body, method = 'GET', reauthenticate = true, timeout = method === 'GET' ? 30000 : 120000, signal, ...options } = {}) {
   const hasBody = body !== undefined;
-  const res = await fetch(path, {
-    ...options, method,
-    headers: {
-      ...(hasBody ? { 'content-type': 'application/json' } : {}),
-      ...(token ? { authorization: 'Bearer ' + token } : {}),
-    },
-    body: hasBody ? JSON.stringify(body) : undefined,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    if (res.status === 401 && reauthenticate && token === TOKEN && token === (localStorage.getItem(TOKEN_KEY) || '')) {
-      saveToken('');
-      showLogin();
+  const readOnly = method === 'GET' || method === 'HEAD';
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal.reason);
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, { once: true });
+  let timedOut = false;
+  const timer = timeout > 0 ? setTimeout(() => { timedOut = true; controller.abort(); }, timeout) : null;
+  try {
+    const res = await fetch(path, {
+      ...options, method, signal: controller.signal,
+      headers: {
+        ...(hasBody ? { 'content-type': 'application/json' } : {}),
+        ...(token ? { authorization: 'Bearer ' + token } : {}),
+      },
+      body: hasBody ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(error => {
+      if (controller.signal.aborted) throw error;
+      if (res.ok) throw new Error(readOnly ? '服务响应不完整，请重试' : '服务响应不完整，操作结果尚未确认，请刷新后查看');
+      return {};
+    });
+    if (!res.ok) {
+      if (res.status === 401 && reauthenticate && token === TOKEN && token === (localStorage.getItem(TOKEN_KEY) || '')) {
+        saveToken('');
+        showLogin();
+      }
+      throw Object.assign(new Error(data.error || data.msg || `HTTP ${res.status}`), { status: res.status, code: data.code, error_reason: data.error_reason, error_detail: data.error_detail, http_status: data.http_status });
     }
-    throw Object.assign(new Error(data.error || data.msg || `HTTP ${res.status}`), { status: res.status, code: data.code, error_reason: data.error_reason, error_detail: data.error_detail, http_status: data.http_status });
+    return data;
+  } catch (error) {
+    if (timedOut) {
+      throw Object.assign(new Error(readOnly ? '请求超时，请检查网络后重试' : '请求超时，操作结果尚未确认，请刷新后查看'), { code: 'request_timeout' });
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
-  return data;
 }
 
 function toast(msg, type = '') {
@@ -155,9 +177,12 @@ document.addEventListener('submit', (e) => {
 }, true);
 
 function showLogin() {
+  bootController?.abort();
+  bootController = null;
   pendingRender = null;
   renderTask?.controller.abort();
   keySecretDialog?.close();
+  $('#startup-view').classList.add('hidden');
   $('#login-view').classList.remove('hidden');
   $('#app-view').classList.add('hidden');
 }
@@ -1796,13 +1821,25 @@ async function pageLogs(main, read, options = {}) {
 }
 async function boot() {
   if (!TOKEN) return showLogin();
+  bootController?.abort();
+  const controller = new AbortController();
+  bootController = controller;
   const session = TOKEN;
+  const active = () => session === TOKEN && bootController === controller && !controller.signal.aborted;
+  pendingRender = null;
+  renderTask?.controller.abort();
+  $('#login-view').classList.add('hidden');
+  $('#app-view').classList.add('hidden');
+  $('#startup-view').classList.remove('hidden');
+  $('#startup-message').textContent = '正在连接…';
+  $('#startup-retry').classList.add('hidden');
   try {
-    const runtime = await api('/api/runtime-info', { token: session });
-    if (session !== TOKEN) return;
+    const runtime = await api('/api/runtime-info', { token: session, signal: controller.signal, timeout: 15000 });
+    if (!active()) return;
     RUNTIME = runtime;
   } catch (error) {
-    if (session !== TOKEN || error.status === 401) return;
+    if (!active() || error.status === 401) return;
+    $('#startup-view').classList.add('hidden');
     $('#login-view').classList.add('hidden');
     $('#app-view').classList.remove('hidden');
     renderNav();
@@ -1811,6 +1848,7 @@ async function boot() {
     $('[data-retry-session]', notice).addEventListener('click', () => boot());
     return;
   }
+  $('#startup-view').classList.add('hidden');
   $('#login-view').classList.add('hidden');
   $('#app-view').classList.remove('hidden');
   restoreRoute(UI.readRoute(location.hash));

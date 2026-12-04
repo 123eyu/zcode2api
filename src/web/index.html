@@ -7,21 +7,54 @@
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f7f7">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#121212">
 <title>zcode2api 控制台</title>
-<link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="preload" href="/inter-variable.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/fonts.css">
-<link rel="stylesheet" href="/style.css">
 <script>
   (function () {
+    function startupFailure(message) {
+      var view = document.getElementById('startup-view');
+      if (!view) {
+        document.addEventListener('DOMContentLoaded', function () { startupFailure(message); }, { once: true });
+        return;
+      }
+      if (view.classList.contains('hidden')) return;
+      document.getElementById('startup-message').textContent = message;
+      document.getElementById('startup-retry').classList.remove('hidden');
+    }
+    window.addEventListener('error', function (event) {
+      if (event.target && event.target.tagName === 'SCRIPT' && event.target.src) startupFailure('页面资源加载失败，请重试。');
+    }, true);
+    document.addEventListener('click', function (event) {
+      if (event.target.id === 'startup-retry') location.reload();
+    });
+    setTimeout(function () { startupFailure('加载较慢，请检查网络后重试。'); }, 30000);
     var t = localStorage.getItem('z2a_theme');
     if (t === 'dark' || (!t && matchMedia('(prefers-color-scheme: dark)').matches)) {
       document.documentElement.classList.add('dark');
     }
   })();
 </script>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="/fonts.css">
+<link rel="stylesheet" href="/style.css">
+<script defer src="/ui-state.js"></script>
+<script defer src="/ui-effects.js"></script>
+<script defer src="/dashboard-charts.js"></script>
+<script defer src="/claims-view.js"></script>
+<script defer src="/cache-details.js"></script>
+<script defer src="/logs-view.js"></script>
+<script defer src="/update-view.js"></script>
+<script defer src="/settings-view.js"></script>
+<script defer src="/theme-toggle.js"></script>
+<script defer src="/app.js"></script>
 </head>
 <body>
 <a class="skip-link" href="#main">跳转到主要内容</a>
+<div id="startup-view" class="login-wrap">
+  <div class="login-card">
+    <h1>zcode2api</h1>
+    <p id="startup-message" role="status" aria-live="polite" style="margin:0;text-align:center">正在加载…</p>
+    <button type="button" id="startup-retry" class="btn hidden">重新加载</button>
+  </div>
+</div>
 <div id="login-view" class="login-wrap hidden">
   <form id="login-form" class="login-card">
     <img class="login-logo" src="/favicon.svg" alt="" width="40" height="40">
@@ -69,15 +102,5 @@
   </div>
   <nav id="nav" class="dock-wrap" aria-label="页面导航"></nav>
 </div>
-<script src="/ui-state.js"></script>
-<script src="/ui-effects.js"></script>
-<script src="/dashboard-charts.js"></script>
-<script src="/claims-view.js"></script>
-<script src="/cache-details.js"></script>
-<script src="/logs-view.js"></script>
-<script src="/update-view.js"></script>
-<script src="/settings-view.js"></script>
-<script src="/theme-toggle.js"></script>
-<script src="/app.js"></script>
 </body>
 </html>

@@ -21,7 +21,7 @@ import (
 )
 
 func (a *App) AdminHandler() http.Handler {
-	files := http.FileServer(http.FS(a.web))
+	files := newWebHandler(a.web)
 	return a.guard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if a.health(w, r, "web") {
 			return
