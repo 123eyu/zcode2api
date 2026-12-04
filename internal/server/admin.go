@@ -151,7 +151,7 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 			accounts := make([]any, 0, len(rows))
 			for _, value := range rows {
 				account := shared.Obj(value)
-				accounts = append(accounts, shared.M{"id": account["id"], "label": account["label"], "platform_name": a.cachedPlatformName(account)})
+				accounts = append(accounts, shared.M{"id": account["id"], "label": account["label"], "customer_id": account["customer_id"], "platform_name": a.cachedPlatformName(account)})
 			}
 			return accounts, 200, nil
 		}
