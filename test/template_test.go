@@ -12,7 +12,7 @@ func TestGatewayTemplateModes(t *testing.T) {
 	const sourceHeader = "X-Zcode-Query-Source"
 	const clientInstruction = "Reply with a short greeting."
 	const subagentInstruction = "Use metric units for distances."
-	const body = `{"model":"smoke-model","max_tokens":16,"system":"` + clientInstruction + `",
+	const body = `{"model":"` + fixtureModel + `","max_tokens":16,"system":"` + clientInstruction + `",
 		"messages":[{"role":"user","content":[{"type":"text","text":"ping"}]}]}`
 
 	token := fixtureAccountToken()
@@ -78,18 +78,22 @@ func TestGatewayTemplateModes(t *testing.T) {
 		check(t, http.Header{sessionHeader: {"main"}, sourceHeader: {"review"}}, "main", "review")
 	})
 	for _, tc := range []struct {
-		name    string
-		headers http.Header
+		name        string
+		headers     http.Header
+		messagePart string
 	}{
-		{"conflicting modes", http.Header{modeHeader: {"main"}, sessionHeader: {"subagent"}}},
-		{"unknown template", http.Header{modeHeader: {"unknown"}}},
-		{"unknown session type", http.Header{sessionHeader: {"unknown"}}},
+		{"conflicting modes", http.Header{modeHeader: {"main"}, sessionHeader: {"subagent"}}, "不一致"},
+		{"unknown template", http.Header{modeHeader: {"unknown"}}, "模板模式"},
+		{"unknown session type", http.Header{sessionHeader: {"unknown"}}, sessionHeader},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, _ := requestWithHeaders(t, "POST", s.gateway+"/v1/messages", key.Secret, body, tc.headers, 400)
-			reply := decode[struct{ Error struct{ Type string } }](t, raw)
-			if reply.Error.Type != "invalid_request_error" {
-				t.Errorf("unexpected Anthropic error: %s", raw)
+			reply := decode[struct {
+				Error struct{ Type, Code, Message string }
+			}](t, raw)
+			if reply.Error.Type != "invalid_request_error" || reply.Error.Code != "unsupported_request" ||
+				!strings.Contains(reply.Error.Message, tc.messagePart) {
+				t.Errorf("want unsupported_request for %q, got %s", tc.name, raw)
 			}
 			select {
 			case <-observed:

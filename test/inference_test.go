@@ -6,10 +6,14 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"zcode2api/internal/server/protocol"
 )
 
+const fixtureModel = protocol.ModelGLM54
+
 const upstreamSSE = `event: message_start
-data: {"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","model":"smoke-model","content":[],"usage":{"input_tokens":3}}}
+data: {"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","model":"` + fixtureModel + `","content":[],"usage":{"input_tokens":3}}}
 
 event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
@@ -43,7 +47,7 @@ func installUpstream(t *testing.T, token string, observed chan<- forwardedTempla
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/zcode-plan/billing/balance", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"code":0,"data":{"balances":[{"total_units":100,"remaining_units":100,"capabilities":["model:smoke-model"]}]}}`)
+		io.WriteString(w, `{"code":0,"data":{"balances":[{"total_units":100,"remaining_units":100,"capabilities":["model:`+fixtureModel+`"]}]}}`)
 	})
 	mux.HandleFunc("POST /api/v1/zcode-plan/anthropic/v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -60,7 +64,7 @@ func installUpstream(t *testing.T, token string, observed chan<- forwardedTempla
 			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
-		if body.Model != "smoke-model" || !body.Stream || len(body.Messages) != 1 {
+		if body.Model != fixtureModel || !body.Stream || len(body.Messages) != 1 {
 			t.Errorf("upstream received model %q, stream %t, %d messages", body.Model, body.Stream, len(body.Messages))
 		} else if msg := body.Messages[0]; msg.Role != "user" || len(msg.Content) != 1 || msg.Content[0] != (textBlock{"text", "ping"}) {
 			t.Errorf("unexpected upstream user message: %+v", msg)
@@ -93,12 +97,12 @@ func TestInferenceProtocols(t *testing.T) {
 	key := s.createKey(t, admin)
 	s.importActiveAccount(t, admin, token)
 	request(t, "GET", s.gateway+"/readyz", "", "", 200)
-	model := decode[struct{ ID string }](t, request(t, "GET", s.gateway+"/v1/models/smoke-model", key.Secret, "", 200))
-	if model.ID != "smoke-model" {
+	model := decode[struct{ ID string }](t, request(t, "GET", s.gateway+"/v1/models/"+fixtureModel, key.Secret, "", 200))
+	if model.ID != fixtureModel {
 		t.Fatalf("model discovery returned %q", model.ID)
 	}
 
-	const message = `"model":"smoke-model","messages":[{"role":"user","content":[{"type":"text","text":"ping"}]}]`
+	const message = `"model":"` + fixtureModel + `","messages":[{"role":"user","content":[{"type":"text","text":"ping"}]}]`
 	completions := 0
 	infer := func(t *testing.T, path, body string) []byte {
 		t.Helper()
@@ -119,7 +123,7 @@ func TestInferenceProtocols(t *testing.T) {
 		}
 	})
 	t.Run("Responses", func(t *testing.T) {
-		raw := infer(t, "/v1/responses", `{"model":"smoke-model","input":"ping"}`)
+		raw := infer(t, "/v1/responses", `{"model":"`+fixtureModel+`","input":"ping"}`)
 		type response struct {
 			ID, Status string
 			Text       string `json:"output_text"`
