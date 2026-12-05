@@ -41,43 +41,59 @@ func BoundedFailureText(value string) string {
 	return value[:end] + "\n…（内容已截断）"
 }
 
-func redactFailureValue(value any) any {
+var failureKeySeparators = strings.NewReplacer("-", "", "_", "")
+
+func redactSecrets(text string, secrets []string) string {
+	for _, secret := range secrets {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[REDACTED]")
+		}
+	}
+	return text
+}
+
+func redactFailureValue(value any, secrets []string) any {
 	switch v := value.(type) {
 	case map[string]any:
 		out := shared.M{}
 		for key, item := range v {
-			name := strings.ToLower(strings.NewReplacer("-", "", "_", "").Replace(key))
+			name := strings.ToLower(failureKeySeparators.Replace(key))
+			key = redactSecrets(key, secrets)
 			if strings.Contains(name, "token") && !strings.Contains(name, "tokens") || strings.Contains(name, "password") || strings.Contains(name, "secret") || strings.Contains(name, "cookie") || strings.Contains(name, "authorization") || strings.Contains(name, "apikey") || strings.Contains(name, "verifyparam") {
 				out[key] = "[REDACTED]"
 			} else {
-				out[key] = redactFailureValue(item)
+				out[key] = redactFailureValue(item, secrets)
 			}
 		}
 		return out
 	case []any:
 		out := make([]any, len(v))
 		for i, item := range v {
-			out[i] = redactFailureValue(item)
+			out[i] = redactFailureValue(item, secrets)
 		}
 		return out
+	case string:
+		return redactSecrets(v, secrets)
 	default:
 		return value
 	}
 }
 
-func FailureBody(body string) string {
+func FailureBody(body string, secrets ...string) string {
 	if value := shared.Parse(body, nil); value != nil {
-		body = shared.JSON(redactFailureValue(value))
+		body = shared.JSON(redactFailureValue(value, secrets))
+	} else {
+		body = redactSecrets(body, secrets)
 	}
 	return BoundedFailureText(body)
 }
 
-func FailureResponseHeaders(headers http.Header) shared.M {
+func FailureResponseHeaders(headers http.Header, secrets ...string) shared.M {
 	out := shared.M{}
 	// Never persist response cookies or authentication headers.
 	for _, key := range []string{"Content-Type", "Retry-After", "X-Request-Id", "Request-Id", "X-Trace-Id", "Trace-Id", "X-Zcode-Trace-Id", "X-Query-Id", "Traceparent"} {
 		if value := headers.Get(key); value != "" {
-			out[key] = BoundedFailureText(value)
+			out[key] = BoundedFailureText(redactSecrets(value, secrets))
 		}
 	}
 	return out

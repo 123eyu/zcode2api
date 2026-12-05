@@ -183,7 +183,7 @@ func (o *ResponseOutput) finishCall(e Event) error {
 		o.event("response.custom_tool_call_input.delta", call.fields(shared.M{"delta": item["input"]}))
 		o.event("response.custom_tool_call_input.done", call.fields(shared.M{"input": item["input"]}))
 	} else {
-		o.event("response.function_call_arguments.done", call.fields(shared.M{"arguments": item["arguments"]}))
+		o.event("response.function_call_arguments.done", call.fields(shared.M{"name": d.Name, "arguments": item["arguments"]}))
 	}
 	o.finishItem(call.index, item)
 	return nil

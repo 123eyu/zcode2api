@@ -84,25 +84,42 @@ type nativeAssistantHistory struct {
 	Content []any
 }
 
+func IsToolUseBlock(kind string) bool {
+	return kind == "tool_use" || kind == "server_tool_use" || kind == "mcp_tool_use"
+}
+
+// Native JSON cannot express a fragment of tool input. Omit that call and its
+// result from both the response and reusable history, preserving block order.
+func (r *Result) completeNativeContent() []any {
+	content := shared.Arr(r.Native["content"])
+	if len(r.IncompleteCalls) == 0 {
+		return content
+	}
+	complete := make([]any, 0, len(content))
+	for _, value := range content {
+		block := shared.Obj(value)
+		if r.IncompleteCalls[shared.Str(block["tool_use_id"])] {
+			continue
+		}
+		if IsToolUseBlock(shared.Str(block["type"])) && r.IncompleteCalls[shared.Str(block["id"])] {
+			continue
+		}
+		complete = append(complete, value)
+	}
+	return complete
+}
+
 func (r *Result) ContinuationItem() any {
 	content := []any{}
 	hasMessage := false
-	for _, value := range shared.Arr(r.Native["content"]) {
+	for _, value := range r.completeNativeContent() {
 		block := shared.Obj(value)
-		if block["tool_use_id"] != nil && r.IncompleteCalls[shared.Str(block["tool_use_id"])] {
-			continue
-		}
 		switch shared.Str(block["type"]) {
 		case "thinking":
 			if !shared.Truth(block["signature"]) {
 				continue
 			}
 		case "redacted_thinking":
-		case "tool_use", "server_tool_use":
-			if r.IncompleteCalls[shared.Str(block["id"])] {
-				continue
-			}
-			hasMessage = true
 		default:
 			hasMessage = true
 		}

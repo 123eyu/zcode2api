@@ -56,7 +56,7 @@ func ValidateCaptchaOptions(value any) error {
 				return fmt.Errorf("http.captcha.timeout_ms 须为 5000 到 120000 的整数")
 			}
 		case "ticket_ttl_ms":
-			if !shared.IntegerInRange(value, 0, 0) && !shared.IntegerInRange(value, 30000, float64(MaxTicketTTL.Milliseconds())) {
+			if !shared.IntegerInRange(value, 0, 0) && !shared.IntegerInRange(value, 30000, MaxTicketTTL.Milliseconds()) {
 				return fmt.Errorf("http.captcha.ticket_ttl_ms 须为 0（关闭）或 30000 到 90000 的整数")
 			}
 		default:

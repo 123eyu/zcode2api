@@ -10,11 +10,6 @@ import (
 	"zcode2api/internal/server/shared"
 )
 
-type chatStreamTool struct {
-	index  int
-	custom bool
-}
-
 type Stream struct {
 	mu                  sync.Mutex
 	w                   http.ResponseWriter
@@ -27,7 +22,7 @@ type Stream struct {
 	includeUsage        bool
 	started             bool
 	terminal            bool
-	chatTools           map[int]chatStreamTool
+	chatTools           map[int]int // Upstream block index to published Chat tool index.
 	responses           *ResponseOutput
 	toolCatalog         *ToolCatalog
 	worker              sync.WaitGroup
@@ -42,7 +37,7 @@ func NewStream(w http.ResponseWriter, r *http.Request, protocol, id, model strin
 		s.responses = NewResponseOutput(tools)
 		s.responses.emit = s.event
 	case "chat":
-		s.chatTools = map[int]chatStreamTool{}
+		s.chatTools = map[int]int{}
 	}
 	s.writer = http.NewResponseController(w)
 	w.Header().Set("X-Request-Id", id)
@@ -112,6 +107,14 @@ func (s *Stream) event(typ string, data shared.M) {
 	s.write("event: " + typ + "\ndata: " + shared.JSON(m) + "\n\n")
 }
 
+func (s *Stream) publishChatCall(e Event) {
+	index := len(s.chatTools)
+	s.chatTools[e.Index] = index
+	call := s.toolCatalog.ChatCall(e.Block, e.Delta)
+	call["index"] = index
+	s.chunk(shared.M{"tool_calls": []any{call}}, nil)
+}
+
 func (s *Stream) OnEvent(e Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -146,25 +149,17 @@ func (s *Stream) OnEvent(e Event) error {
 			s.chunk(shared.M{field: e.Text}, nil)
 		}
 	case "tool_start":
-		definition := s.toolCatalog.definition(e.Name)
-		tool := chatStreamTool{index: len(s.chatTools), custom: definition.Kind == "custom"}
-		s.chatTools[e.Index] = tool
-		call := shared.M{"index": tool.index, "id": e.ID, "type": "function", "function": shared.M{"name": definition.Name, "arguments": ""}}
-		if tool.custom {
-			call = shared.M{"index": tool.index, "id": e.ID, "type": "custom", "custom": shared.M{"name": definition.Name, "input": ""}}
+		if s.toolCatalog.ByName[e.Name].Kind == "function" {
+			s.publishChatCall(e)
 		}
-		s.chunk(shared.M{"tool_calls": []any{call}}, nil)
 	case "tool_delta":
-		if tool, ok := s.chatTools[e.Index]; ok && !tool.custom {
-			s.chunk(shared.M{"tool_calls": []any{shared.M{"index": tool.index, "function": shared.M{"arguments": e.Delta}}}}, nil)
+		if index, published := s.chatTools[e.Index]; published {
+			s.chunk(shared.M{"tool_calls": []any{shared.M{"index": index, "function": shared.M{"arguments": e.Delta}}}}, nil)
 		}
 	case "tool_end":
-		if tool, ok := s.chatTools[e.Index]; ok && tool.custom {
-			input, err := customToolInput(e.Block["input"])
-			if err != nil {
-				return err
-			}
-			s.chunk(shared.M{"tool_calls": []any{shared.M{"index": tool.index, "custom": shared.M{"input": input}}}}, nil)
+		// Custom input is now complete and has passed grammar validation.
+		if _, published := s.chatTools[e.Index]; !published {
+			s.publishChatCall(e)
 		}
 	}
 	return s.writeError

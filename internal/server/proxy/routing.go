@@ -74,12 +74,12 @@ func ValidateOutboundProxyFields(value any) error {
 				return fmt.Errorf("Mihomo 可执行文件路径无效")
 			}
 		case "refresh_interval_sec", "rotation_interval_sec":
-			minimum, label := 60.0, "订阅刷新间隔"
+			minimum, label := int64(60), "订阅刷新间隔"
 			if key == "rotation_interval_sec" {
 				minimum, label = 0, "代理轮换间隔"
 			}
 			if !shared.IntegerInRange(value, minimum, 86400) {
-				return fmt.Errorf("%s须为 %.0f 到 86400 的整数秒", label, minimum)
+				return fmt.Errorf("%s须为 %d 到 86400 的整数秒", label, minimum)
 			}
 		default:
 			return fmt.Errorf("未知代理设置 outbound_proxy.%s", key)

@@ -49,8 +49,19 @@ func NewToolCatalog(ctx context.Context, root string, value any, protocol string
 	if !ok {
 		return nil, fault.Invalid("tools 必须为工具数组")
 	}
+	mcpToolsets := map[string]bool{}
 	for _, value := range list {
 		t := shared.Obj(value)
+		if protocol == "anthropic" && t["type"] == "mcp_toolset" {
+			// A toolset configures a server, not a callable tool name.
+			server, _ := t["mcp_server_name"].(string)
+			if strings.TrimSpace(server) == "" || mcpToolsets[server] {
+				return nil, fault.Invalid("mcp_toolset 需要非空且唯一的 mcp_server_name")
+			}
+			mcpToolsets[server] = true
+			c.Tools = append(c.Tools, shared.Clone(t))
+			continue
+		}
 		if protocol == "responses" && shared.Str(t["type"]) == "namespace" {
 			namespace := shared.Str(t["name"])
 			children, ok := t["tools"].([]any)
@@ -82,7 +93,11 @@ func NewToolCatalog(ctx context.Context, root string, value any, protocol string
 }
 
 func compareToolNames(a, b any) int {
-	return strings.Compare(shared.Str(shared.Obj(a)["name"]), shared.Str(shared.Obj(b)["name"]))
+	left, right := shared.Obj(a), shared.Obj(b)
+	if order := strings.Compare(shared.Str(left["name"]), shared.Str(right["name"])); order != 0 {
+		return order
+	}
+	return strings.Compare(shared.Str(left["mcp_server_name"]), shared.Str(right["mcp_server_name"]))
 }
 
 func (c *ToolCatalog) add(t shared.M, namespace, namespaceDescription string) error {
@@ -205,6 +220,9 @@ func (c *ToolCatalog) HasWebSearch() bool {
 }
 
 func (c *ToolCatalog) ValidateCall(ctx context.Context, name string, arguments any) error {
+	if _, ok := arguments.(shared.M); !ok {
+		return &fault.Failure{Kind: "server", Code: "invalid_tool_input", Message: "上游工具调用的 input 必须为 JSON 对象"}
+	}
 	if c.protocol == "anthropic" {
 		return nil
 	}
@@ -223,9 +241,6 @@ func (c *ToolCatalog) ValidateCall(ctx context.Context, name string, arguments a
 }
 
 func customToolInput(arguments any) (string, error) {
-	if s, ok := arguments.(string); ok {
-		arguments = shared.Parse(s, nil)
-	}
 	input, ok := shared.Obj(arguments)["input"].(string)
 	if !ok {
 		return "", &fault.Failure{Kind: "server", Code: "invalid_tool_input", Message: "上游 custom 工具参数缺少 input 字符串"}
@@ -233,19 +248,14 @@ func customToolInput(arguments any) (string, error) {
 	return input, nil
 }
 
-func (d toolDefinition) chatCall(id string, arguments any) (shared.M, error) {
+// ChatCall formats an upstream tool block. Custom inputs have already passed
+// ValidateCall. Function arguments retain their original wire representation.
+func (c *ToolCatalog) ChatCall(block shared.M, arguments string) shared.M {
+	d := c.ByName[shared.Str(block["name"])]
 	if d.Kind == "custom" {
-		input, e := customToolInput(arguments)
-		if e != nil {
-			return nil, e
-		}
-		return shared.M{"id": id, "type": "custom", "custom": shared.M{"name": d.Name, "input": input}}, nil
+		return shared.M{"id": block["id"], "type": "custom", "custom": shared.M{"name": d.Name, "input": shared.Obj(block["input"])["input"]}}
 	}
-	value, ok := arguments.(string)
-	if !ok {
-		value = shared.JSON(arguments)
-	}
-	return shared.M{"id": id, "type": "function", "function": shared.M{"name": d.Name, "arguments": value}}, nil
+	return shared.M{"id": block["id"], "type": "function", "function": shared.M{"name": d.Name, "arguments": arguments}}
 }
 
 func (d toolDefinition) startItem(id, callID string) shared.M {

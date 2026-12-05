@@ -216,7 +216,7 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 			cache["cached_tokens"] = shared.Num(cache["cached_tokens"]) + shared.Num(row["cached_tokens"])
 			cache["input_tokens"] = shared.Num(cache["input_tokens"]) + shared.Num(row["tin"])
 		}
-		usageColumns := "COALESCE(SUM(tokens_in),0) input_tokens,COALESCE(SUM(tokens_out),0) output_tokens,COALESCE(SUM(COALESCE(tokens_in,0)+COALESCE(tokens_out,0)),0) total_tokens"
+		usageColumns := "COALESCE(SUM(tokens_in),0) input_tokens,COALESCE(SUM(tokens_out),0) output_tokens," + summedUsageTokens + " total_tokens"
 		usage := firstRow(a.rowsContext(ctx, "SELECT "+usageColumns+",COALESCE(SUM(ts>?),0) busy_total,COALESCE(SUM(ts>? AND status='busy'),0) busy_count FROM usage_log", until-86400000, until-86400000))
 		if usage == nil {
 			if err := ctx.Err(); err != nil {
@@ -288,7 +288,11 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		if r.URL.Query().Has("page") {
 			return a.pagedUsageLogs(r)
 		}
-		rows := a.rows("SELECT "+usageLogColumns+" FROM "+usageLogWithLabels+" ORDER BY u.ts DESC LIMIT ?", limitQuery(r, 100, 500))
+		var selection logSelection
+		if err := selection.filterStatus(r.URL.Query().Get("status")); err != nil {
+			return adminError(http.StatusBadRequest, err.Error())
+		}
+		rows := a.rowsContext(ctx, "SELECT "+usageLogColumns+" FROM "+usageLogWithLabels+selection.where()+" ORDER BY u.ts DESC LIMIT ?", append(selection.args, limitQuery(r, 100, 500))...)
 		return publicUsageLogs(rows), 200, nil
 	case "GET /api/performance":
 		return a.performance(limitQuery(r, 100, 1000)), 200, nil
@@ -324,8 +328,10 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 		}
 		return a.updateStatus(), 202, nil
 	case "GET /api/settings":
-		out := a.config(strings.Fields(settings.EditableSettings + " web_port gateway_port")...)
-		out["overrides"] = shared.Obj(a.setting("config_overrides", shared.M{}))
+		a.configMu.RLock()
+		out := shared.M{"overrides": a.overrides}
+		shared.CopyFields(out, a.cfg, strings.Fields(settings.EditableSettings+" web_port gateway_port")...)
+		a.configMu.RUnlock()
 		out["inference_driver"] = settings.InferenceDriver
 		out["zcode_fingerprint_version"] = wire.ZCodeVersion()
 		return out, 200, nil
@@ -399,7 +405,7 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 			return adminError(400, e.Error())
 		}
 		a.configMu.Lock()
-		over := shared.Obj(a.setting("config_overrides", shared.M{}))
+		over := shared.Clone(a.overrides)
 		next := shared.Clone(a.cfg)
 		for k := range strings.FieldsSeq(settings.EditableSettings) {
 			v, present := b[k]
@@ -426,7 +432,7 @@ func (a *App) adminRoute(r *http.Request, b shared.M) (any, int, error) {
 			a.configMu.Unlock()
 			return ok, 200, e
 		}
-		a.cfg = next
+		a.cfg, a.overrides = next, over
 		a.configMu.Unlock()
 		if b["poll_concurrency"] != nil {
 			shared.Wake(a.pollWake)
@@ -616,8 +622,8 @@ func (a *App) usageStats(r *http.Request) shared.M {
 		"utc_offset_minutes": offset / 60,
 		"byHour":             byHour,
 		"byModel":            readRows("SELECT model,COUNT(*) reqs,COALESCE(SUM(tokens_in),0) tin,COALESCE(SUM(tokens_out),0) tout,COALESCE(SUM(CASE WHEN status='success' THEN 1 ELSE 0 END),0) ok FROM usage_log WHERE ts>=? AND ts<=? GROUP BY model ORDER BY reqs DESC", since, until),
-		"byKey":              readRows("SELECT k.name,u.key_id,COUNT(*) reqs,COALESCE(SUM(COALESCE(u.tokens_in,0)+COALESCE(u.tokens_out,0)),0) tokens FROM usage_log u LEFT JOIN keys k ON k.id=u.key_id WHERE u.ts>=? AND u.ts<=? GROUP BY u.key_id ORDER BY reqs DESC", since, until),
-		"byAccount":          readRows("SELECT a.label,u.account_id,COUNT(*) reqs,SUM(CASE WHEN u.status='success' THEN 1 ELSE 0 END) ok,SUM(CASE WHEN u.status='busy' THEN 1 ELSE 0 END) busy,COALESCE(SUM(COALESCE(u.tokens_in,0)+COALESCE(u.tokens_out,0)),0) tokens FROM usage_log u LEFT JOIN accounts a ON a.id=u.account_id WHERE u.ts>=? AND u.ts<=? GROUP BY u.account_id ORDER BY reqs DESC", since, until),
+		"byKey":              readRows("SELECT k.name,u.key_id,COUNT(*) reqs,"+summedUsageTokens+" tokens FROM usage_log u LEFT JOIN keys k ON k.id=u.key_id WHERE u.ts>=? AND u.ts<=? GROUP BY u.key_id ORDER BY reqs DESC", since, until),
+		"byAccount":          readRows("SELECT a.label,u.account_id,COUNT(*) reqs,SUM(CASE WHEN u.status='success' THEN 1 ELSE 0 END) ok,SUM(CASE WHEN u.status='busy' THEN 1 ELSE 0 END) busy,"+summedUsageTokens+" tokens FROM usage_log u LEFT JOIN accounts a ON a.id=u.account_id WHERE u.ts>=? AND u.ts<=? GROUP BY u.account_id ORDER BY reqs DESC", since, until),
 		"byStatus":           readRows("SELECT status,COUNT(*) n FROM usage_log WHERE ts>=? AND ts<=? GROUP BY status", since, until),
 		"ttft":               ttft,
 	}
@@ -630,7 +636,7 @@ func (a *App) performance(limit int) shared.M {
 		row["timings"] = shared.Parse(row["timings"], nil)
 	}
 	metrics := shared.M{}
-	for _, stage := range strings.Fields("queue_ms retry_ms ttft_ms first_reasoning_ms first_text_ms generation_ms total_ms") {
+	for _, stage := range strings.Fields("prepare_ms queue_ms retry_ms ttft_ms upstream_ttft_ms first_reasoning_ms first_text_ms generation_ms total_ms") {
 		xs := []float64{}
 		for _, v := range rows {
 			m := shared.Obj(shared.Obj(v)["timings"])
@@ -648,5 +654,5 @@ func (a *App) performance(limit int) shared.M {
 		}
 		metrics[stage] = m
 	}
-	return shared.M{"requests": len(rows), "metrics": metrics, "note": "首字包含思考或实际工具调用；未观测到的阶段为空。generation_ms 是该 HTTP 回合首末输出事件间隔，不能单独视为模型纯生成耗时。"}
+	return shared.M{"requests": len(rows), "metrics": metrics, "note": "新记录从网关入口计时，历史记录从协议准备完成后计时。prepare_ms 包含请求解析、历史恢复和工具准备。upstream_ttft_ms 从本次模型派发到首次输出，包含网络往返。首输出包括思考与工具调用。"}
 }

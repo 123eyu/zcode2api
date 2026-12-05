@@ -113,11 +113,6 @@ type captchaVerification struct {
 	accepted bool
 }
 
-func (a *App) captchaAccountVersion(account shared.M) string {
-	token := shared.Str(a.tokens(shared.Str(account["id"]))["zcode_jwt"])
-	return captchasdk.CaptchaCredentialVersion(account, token)
-}
-
 func validateCaptchaRequestToken(verification captchaVerification, account shared.M, token string) *fault.Failure {
 	if verification.pool != nil && verification.pool.scope.accountVersion != captchasdk.CaptchaCredentialVersion(account, token) {
 		return captchasdk.CaptchaScopeChanged()
@@ -134,33 +129,44 @@ func (a *App) captchaScope(ctx context.Context, account shared.M, purpose string
 	if shared.Str(account["id"]) == "" {
 		return captchaTicketScope{}, captchasdk.CaptchaScopeChanged()
 	}
-	scope := captchaTicketScope{sceneKey: a.captchaSceneKey(ctx), accountID: shared.Str(account["id"]), accountVersion: a.captchaAccountVersion(account), purpose: purpose, guard: a.captchaRequestScope(ctx, account, scene), accountDevice: a.upstreamScope(ctx, account, a.origin, true).device}
-	if scope.accountVersion == "" {
-		return scope, &fault.Failure{Kind: "auth", Code: "authentication_error", Message: "验证账号凭据不可用"}
+	token, failure := a.decodeInferenceJWT(shared.Str(account["enc_tokens"]))
+	if failure != nil {
+		return captchaTicketScope{}, failure
 	}
+	scope := captchaTicketScope{sceneKey: a.captchaSceneKey(ctx), accountID: shared.Str(account["id"]), accountVersion: captchasdk.CaptchaCredentialVersion(account, token), purpose: purpose, guard: a.captchaRequestScope(ctx, account, scene), accountDevice: a.upstreamScope(ctx, account, a.origin, true).device}
 	scope.route, scope.pooled = ctx.Value(routing.ProxySelectionKey{}).(routing.ProxySelection)
 	a.captcha.mu.Lock()
 	current := a.captcha.scenes[scope.sceneKey]
 	scope.generation = current.Generation
 	valid := current.Generation != 0 && current.Loading == nil && shared.JSON(current.Value) == shared.JSON(scene)
 	a.captcha.mu.Unlock()
-	if !valid || !a.captchaScopeCurrent(ctx, scope) {
+	if !valid {
 		return captchaTicketScope{}, captchasdk.CaptchaScopeChanged()
 	}
-	return scope, nil
+	return scope, a.checkCaptchaScope(ctx, scope)
 }
 
 func (a *App) captchaScopeCurrent(ctx context.Context, scope captchaTicketScope) bool {
-	account := a.account(scope.accountID)
+	return a.checkCaptchaScope(ctx, scope) == nil
+}
+
+func (a *App) checkCaptchaScope(ctx context.Context, scope captchaTicketScope) *fault.Failure {
+	account, token, failure := a.currentAccountCredential(ctx, scope.accountID, scope.purpose == captchasdk.CaptchaPurposeInference)
+	if failure != nil {
+		return failure
+	}
 	route, pooled := ctx.Value(routing.ProxySelectionKey{}).(routing.ProxySelection)
-	if account == nil || scope.accountVersion == "" || account["status"] == "needs_relogin" || account["status"] == "disabled" || pooled != scope.pooled || route != scope.route || scope.sceneKey != a.captchaSceneKey(ctx) || scope.accountVersion != a.captchaAccountVersion(account) {
-		return false
+	if pooled != scope.pooled || route != scope.route || scope.sceneKey != a.captchaSceneKey(ctx) || scope.accountVersion != captchasdk.CaptchaCredentialVersion(account, token) {
+		return captchasdk.CaptchaScopeChanged()
 	}
 	a.captcha.mu.Lock()
 	scene := a.captcha.scenes[scope.sceneKey]
 	valid := scene.Generation == scope.generation && scene.Loading == nil && shared.Truth(scene.Value["enabled"]) && time.Now().Before(scene.Expires)
 	a.captcha.mu.Unlock()
-	return valid
+	if !valid {
+		return captchasdk.CaptchaScopeChanged()
+	}
+	return nil
 }
 
 func (a *App) captchaPool(scope captchaTicketScope) *captchaTicketPool {

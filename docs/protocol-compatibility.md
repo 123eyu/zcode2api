@@ -87,12 +87,12 @@ Chat 的语法位于 `custom.format.grammar.{syntax,definition}`，Responses 位
 
 Anthropic 上游只有顶层 `system`，无法原生表达独立的 developer 角色或中途 system 更新，因此不能保证等价保留 OpenAI 的角色优先级、冲突处理和历史作用域。
 
-Chat Completions 和 Responses 按以下顺序选择模式。优先读取请求头 `X-Zcode-Instruction-Mode`，其次是请求体 `instruction_mode`，再使用 Responses 父记录中的 `history` 模式、API 密钥的「OpenAI 指令模式」和默认的 `scoped`。
+Chat Completions 和 Responses 优先使用请求头 `X-Zcode-Instruction-Mode`，其次使用请求体 `instruction_mode`。两者均省略时，Responses 续聊优先继承父记录保存的模式。其后使用 API 密钥配置的「OpenAI 指令模式」，密钥也未配置时使用 `history`。
 
 | 模式 | 行为 |
 | --- | --- |
-| `scoped`（默认） | developer 和中途 system 指令保留在顶层 system，标注来源角色和生效边界，对话中仅放位置标记。标记按首条转换指令的角色与内容稳定生成，避免相同请求因随机标记破坏缓存前缀。Responses `instructions` 按 developer 处理 |
-| `history`（可选） | 开头的 system/developer 和 Responses 顶层 `instructions` 仍放入 system；中途 system/developer 在原位置转换为带来源角色和生效边界的 user 内容块。每次请求预置相同的系统桥接说明，使用固定标记和按源消息顺序生成的编号，避免首次或后续中途更新改写系统前缀 |
+| `history`（默认） | 开头的 system/developer 和 Responses 顶层 `instructions` 仍放入 system。中途 system/developer 在原位置转换为带来源角色和生效边界的 user 内容块。每次请求预置相同的系统桥接说明，使用固定标记和按源消息顺序生成的编号，避免首次或后续中途更新改写系统前缀 |
+| `scoped`（显式选择或继承） | developer 和中途 system 指令保留在顶层 system，标注来源角色和生效边界，对话中仅放位置标记。标记按首条转换指令的角色与内容稳定生成，避免相同请求因随机标记破坏缓存前缀。Responses `instructions` 按 developer 处理 |
 | `strict` | 拒绝需要角色或作用域近似转换的指令，返回 `400 unsupported_instruction_semantics`，不发送上游；开头的普通 system 可直接转换 |
 
 scoped/history 均依赖模型理解角色和位置标记，可能误解或扩大指令范围，不能保证与原生角色优先级等价。scoped 发生近似转换时，响应附带：
@@ -112,7 +112,7 @@ history 模式返回 `X-Zcode-Instruction-Mode: history`，发生角色转换时
 
 Responses 按以下优先级确定会话亲和标识：按既有规则识别的有效显式会话标识（`X-Session-Id` 优先，其次 `metadata.user_id`）→ `previous_response_id` 对应响应保存的标识 → 为首次请求生成的独立标识。首次标识结合当前密钥与网关生成的响应 ID，避免同一密钥的独立对话混用会话。
 
-续聊及从同一父响应分出的分支默认继承父会话。显式会话标识可覆盖继承值，覆盖后的标识保存在子响应中，父响应保留原标识。`previous_response_id` 可恢复对话历史、会话身份及已保存的 `history` 模式。需要沿用顶层 `instructions` 时，在续聊请求中重新提交。
+续聊及从同一父响应分出的分支默认继承父会话。显式会话标识可覆盖继承值，覆盖后的标识保存在子响应中，父响应保留原标识。`previous_response_id` 可恢复对话历史、会话身份，以及父记录保存的 `history` 或 `scoped` 模式。若父轮使用 `strict`，子轮按当前请求、密钥配置和默认值重新选择。需要沿用顶层 `instructions` 时，在续聊请求中重新提交。
 
 ### 工具继承
 

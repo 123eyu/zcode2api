@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -11,6 +12,11 @@ import (
 var ModelSuffix = regexp.MustCompile(`(?i)\[(1m|200k)\]$`)
 
 var toolName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+
+func positiveRequestLimit(value any) (int64, bool) {
+	n, ok := shared.ExactInteger(value)
+	return n, ok && n > 0 && n <= 1<<53-1
+}
 
 func blocks(v any) ([]any, error) {
 	if v == nil {
@@ -58,11 +64,19 @@ func blocks(v any) ([]any, error) {
 	return out, nil
 }
 
-func toolResultContent(content any) (any, error) {
-	if _, ok := content.(string); ok {
-		return content, nil
+func toolResultMessage(id, content any) (shared.M, error) {
+	callID, ok := id.(string)
+	if !ok || strings.TrimSpace(callID) == "" {
+		return nil, fault.Invalid("工具结果缺少调用 ID")
 	}
-	return blocks(content)
+	if _, ok := content.(string); !ok {
+		parts, err := blocks(content)
+		if err != nil {
+			return nil, err
+		}
+		content = parts
+	}
+	return shared.M{"role": "user", "content": []any{shared.M{"type": "tool_result", "tool_use_id": callID, "content": content}}}, nil
 }
 
 // Anthropic requires tool results before text in the user turn following tool_use.
@@ -79,20 +93,91 @@ func conversationMessages(messages []any) []any {
 	}
 	for _, value := range out {
 		m := shared.Obj(value)
-		if shared.Str(m["role"]) != "user" {
+		if m["role"] != "user" {
 			continue
 		}
 		results, other := []any{}, []any{}
-		for _, block := range shared.Arr(m["content"]) {
-			if shared.Str(shared.Obj(block)["type"]) == "tool_result" {
-				results = append(results, block)
+		for _, value := range shared.Arr(m["content"]) {
+			block := shared.Obj(value)
+			if block["type"] == "tool_result" {
+				results = append(results, value)
 			} else {
-				other = append(other, block)
+				other = append(other, value)
 			}
 		}
-		m["content"] = append(results, other...)
+		if len(results) > 0 {
+			m["content"] = append(results, other...)
+		}
 	}
 	return out
+}
+
+type RequestPurpose uint8
+
+const (
+	ForInference RequestPurpose = iota
+	ForTokenCount
+)
+
+// Adjacent messages with the same role form one Anthropic turn. Inspect native
+// messages in place so signed blocks, cache breakpoints and string content survive.
+func validateToolHistory(messages []any, purpose RequestPurpose) error {
+	pending := map[string]bool{}
+	previousRole := ""
+	userContentStarted := false
+	for i, value := range messages {
+		message := shared.Obj(value)
+		role, _ := message["role"].(string)
+		if role != "user" && role != "assistant" && role != "system" {
+			return fault.Invalid(fmt.Sprintf("messages[%d].role 只支持 user、assistant 和 system", i))
+		}
+		// Claude Code inserts system updates between messages. They do not
+		// start a new tool turn or reset the ordering of user content.
+		if role != "system" && role != previousRole {
+			if previousRole == "user" && len(pending) > 0 {
+				return fault.Invalid("上一轮工具调用尚有结果缺失")
+			}
+			userContentStarted = false
+			previousRole = role
+		}
+		if _, ok := message["content"].(string); ok {
+			userContentStarted = userContentStarted || role == "user"
+			continue
+		}
+		content, ok := message["content"].([]any)
+		if !ok {
+			return fault.Invalid("消息 content 必须为字符串或内容块数组")
+		}
+		for _, value := range content {
+			block := shared.Obj(value)
+			switch shared.Str(block["type"]) {
+			case "tool_use":
+				id, _ := block["id"].(string)
+				name, _ := block["name"].(string)
+				if role != "assistant" || strings.TrimSpace(id) == "" || pending[id] || strings.TrimSpace(name) == "" {
+					return fault.Invalid("tool_use 必须在 assistant 消息中提供工具名和本轮唯一的调用 ID")
+				}
+				if _, ok := block["input"].(shared.M); !ok {
+					return fault.Invalid("历史 tool_use 的 input 必须为 JSON 对象")
+				}
+				pending[id] = true
+			case "tool_result":
+				id, _ := block["tool_use_id"].(string)
+				if role != "user" || !pending[id] || userContentStarted {
+					return fault.Invalid("tool_result 必须位于下一轮 user 内容开头，并对应尚未返回结果的调用 ID")
+				}
+				delete(pending, id)
+			default:
+				userContentStarted = userContentStarted || role == "user"
+			}
+		}
+	}
+	// A token-count snapshot may end while tools are running. Once ordinary
+	// user content starts, the missing results can no longer be appended.
+	if len(pending) > 0 && (purpose != ForTokenCount || userContentStarted) {
+		return fault.Invalid("需要提交上一轮工具调用的结果才能继续生成")
+	}
+	return nil
 }
 
 func ChatMessages(items any, instructions *InstructionContext, tools *ToolCatalog) ([]any, error) {
@@ -122,11 +207,7 @@ func chatMessage(m shared.M, instructions *InstructionContext, tools *ToolCatalo
 		return instructions.message(m, conversation)
 	}
 	if role == "tool" {
-		content, e := toolResultContent(m["content"])
-		if e != nil {
-			return nil, e
-		}
-		return shared.M{"role": "user", "content": []any{shared.M{"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": content}}}, nil
+		return toolResultMessage(m["tool_call_id"], m["content"])
 	}
 	if role != "user" && role != "assistant" {
 		return nil, fault.Invalid("不支持消息角色 " + role)
@@ -135,15 +216,18 @@ func chatMessage(m shared.M, instructions *InstructionContext, tools *ToolCatalo
 	if e != nil {
 		return nil, e
 	}
-	for _, v := range shared.Arr(m["tool_calls"]) {
+	calls, ok := m["tool_calls"].([]any)
+	if m["tool_calls"] != nil && (!ok || len(calls) > 0 && role != "assistant") {
+		return nil, fault.Invalid("tool_calls 必须是 assistant 消息的调用数组")
+	}
+	for _, v := range calls {
 		call := shared.Obj(v)
 		kind := shared.Str(shared.Fallback(call["type"], "function"))
-		f := shared.Obj(call[kind])
-		input, e := historyToolInput(kind, f)
+		block, e := tools.historyCall(call["id"], kind, shared.Obj(call[kind]))
 		if e != nil {
 			return nil, e
 		}
-		content = append(content, shared.M{"type": "tool_use", "id": call["id"], "name": tools.historyName(f), "input": input})
+		content = append(content, block)
 	}
 	// A display-only reasoning message has no signed content to replay.
 	if role == "assistant" && len(content) == 0 && shared.Truth(m["reasoning_content"]) {
@@ -152,22 +236,34 @@ func chatMessage(m shared.M, instructions *InstructionContext, tools *ToolCatalo
 	return shared.M{"role": role, "content": content}, nil
 }
 
-func historyToolInput(kind string, call shared.M) (any, error) {
+func (tools *ToolCatalog) historyCall(id any, kind string, call shared.M) (shared.M, error) {
+	callID, ok := id.(string)
+	name, _ := call["name"].(string)
+	if !ok || strings.TrimSpace(callID) == "" || !toolName.MatchString(name) {
+		return nil, fault.Invalid("历史工具调用需要有效的调用 ID 和工具名称")
+	}
+	var input shared.M
 	switch kind {
 	case "custom":
 		text, ok := call["input"].(string)
 		if !ok {
 			return nil, fault.Invalid("历史 custom 工具的 input 必须为字符串")
 		}
-		return shared.M{"input": text}, nil
+		input = shared.M{"input": text}
 	case "function":
-		if input := shared.Parse(shared.Fallback(call["arguments"], "{}"), nil); input != nil {
-			return input, nil
+		switch args := call["arguments"].(type) {
+		case string:
+			input, _ = shared.Parse(args, nil).(shared.M)
+		case shared.M:
+			input = args
 		}
-		return nil, fault.Invalid("历史工具参数不是有效 JSON")
+		if input == nil {
+			return nil, fault.Invalid("历史 function 工具的 arguments 必须为 JSON 对象，无参调用请传 {}")
+		}
 	default:
 		return nil, fault.Invalid("不支持的历史工具调用类型 " + kind)
 	}
+	return shared.M{"type": "tool_use", "id": callID, "name": tools.historyName(call), "input": input}, nil
 }
 
 func ResponseMessages(input any, instructions *InstructionContext, tools *ToolCatalog) ([]any, error) {
@@ -198,17 +294,17 @@ func ResponseMessages(input any, instructions *InstructionContext, tools *ToolCa
 			if shared.Str(m["type"]) == "custom_tool_call" {
 				kind = "custom"
 			}
-			value, e := historyToolInput(kind, m)
+			block, e := tools.historyCall(m["call_id"], kind, m)
 			if e != nil {
 				return nil, e
 			}
-			out = append(out, shared.M{"role": "assistant", "content": []any{shared.M{"type": "tool_use", "id": m["call_id"], "name": tools.historyName(m), "input": value}}})
+			out = append(out, shared.M{"role": "assistant", "content": []any{block}})
 		case "function_call_output", "custom_tool_call_output":
-			content, e := toolResultContent(m["output"])
+			message, e := toolResultMessage(m["call_id"], m["output"])
 			if e != nil {
 				return nil, e
 			}
-			out = append(out, shared.M{"role": "user", "content": []any{shared.M{"type": "tool_result", "tool_use_id": m["call_id"], "content": content}}})
+			out = append(out, message)
 		case "web_search_call":
 			// Responses history carries the action and URLs, not Anthropic's
 			// encrypted result blocks. Preserve the available context as text.
@@ -248,12 +344,25 @@ func ResponseMessages(input any, instructions *InstructionContext, tools *ToolCa
 	return out, nil
 }
 
-func BuildRequest(body shared.M, protocol, model, level string, catalog *ToolCatalog, instructions *InstructionContext, template SystemTemplate) (shared.M, error) {
+// Only Body is sent upstream. The other fields describe conversions for the
+// caller and constrain new tool calls without changing the conversation history.
+type PreparedRequest struct {
+	Body          shared.M
+	Compatibility []string
+	selectedTool  string
+	noToolCalls   bool
+}
+
+func (p *PreparedRequest) AllowsTool(name string) bool {
+	return !p.noToolCalls && (p.selectedTool == "" || p.selectedTool == name)
+}
+
+func BuildRequest(purpose RequestPurpose, body shared.M, protocol, model, level string, catalog *ToolCatalog, instructions *InstructionContext, template SystemTemplate) (*PreparedRequest, error) {
 	body = cleanZCodeClientPrompt(body, protocol)
 	if len(shared.Arr(body["functions"])) > 0 || body["function_call"] != nil {
 		return nil, fault.Invalid("请使用 tools，不支持旧版 functions")
 	}
-	if body["n"] != nil && shared.Num(body["n"]) != 1 {
+	if n := body["n"]; n != nil && !shared.IntegerInRange(n, 1, 1) {
 		return nil, fault.Invalid("仅支持 n=1")
 	}
 	system := []any{}
@@ -265,14 +374,21 @@ func BuildRequest(body shared.M, protocol, model, level string, catalog *ToolCat
 	}
 	tools := catalog.Tools
 	var request shared.M
+	var strictJSONOutput bool
 	if protocol == "anthropic" {
 		b, e := blocks(body["system"])
 		if e != nil {
 			return nil, e
 		}
 		system = append(system, b...)
-		request = shared.Clone(body)
+		request = body
+		// Native output_config.format requests schema enforcement directly.
+		outputFormat := shared.Obj(shared.Obj(body["output_config"])["format"])
+		strictJSONOutput = outputFormat["type"] == "json_schema"
 		delete(request, "instruction_mode")
+		for _, key := range []string{"reasoning_effort", "reasoningLevel", "thinking_level", "reasoning", "enable_thinking"} {
+			delete(request, key)
+		}
 		if body["tools"] != nil {
 			request["tools"] = tools
 		}
@@ -291,15 +407,16 @@ func BuildRequest(body shared.M, protocol, model, level string, catalog *ToolCat
 				return nil, fault.Invalid("当前网关不支持 conversation，请使用 previous_response_id 或显式提交历史")
 			}
 			catalog.includeSearchSources = slices.Contains(shared.Arr(body["include"]), "web_search_call.action.sources")
-			if limit := body["max_tool_calls"]; limit != nil {
-				if !shared.IntegerInRange(limit, 1, 1<<53-1) {
+			if value := body["max_tool_calls"]; value != nil {
+				limit, ok := positiveRequestLimit(value)
+				if !ok {
 					return nil, fault.Invalid("max_tool_calls 必须为正整数")
 				}
 				for i, value := range tools {
 					tool := shared.Obj(value)
 					if tool["type"] == nativeWebSearchType {
 						tools = slices.Clone(tools)
-						tools[i] = shared.Merge(tool, shared.M{"max_uses": min(shared.Integer(tool["max_uses"]), shared.Integer(limit))})
+						tools[i] = shared.Merge(tool, shared.M{"max_uses": min(shared.Integer(tool["max_uses"]), limit)})
 						break
 					}
 				}
@@ -309,7 +426,11 @@ func BuildRequest(body shared.M, protocol, model, level string, catalog *ToolCat
 		if e != nil {
 			return nil, e
 		}
-		request = shared.M{"messages": conversationMessages(messages), "max_tokens": shared.First(body["max_completion_tokens"], body["max_tokens"], body["max_output_tokens"], 128000)}
+		limit := shared.First(body["max_completion_tokens"], body["max_tokens"], body["max_output_tokens"], MaxOutputTokens)
+		if protocol == "responses" && body["max_output_tokens"] != nil {
+			limit = body["max_output_tokens"]
+		}
+		request = shared.M{"messages": conversationMessages(messages), "max_tokens": limit}
 		shared.CopyFields(request, body, "temperature", "top_p", "top_k", "metadata", "thinking")
 		if stop, ok := body["stop"]; ok {
 			if s, ok := stop.(string); ok {
@@ -330,9 +451,6 @@ func BuildRequest(body shared.M, protocol, model, level string, catalog *ToolCat
 			case "none":
 				c["type"] = "none"
 			case "required":
-				if len(tools) == 0 {
-					return nil, fault.Invalid("tool_choice=required 需要至少一个工具")
-				}
 				c["type"] = "any"
 			default:
 				m := shared.Obj(choice)
@@ -353,42 +471,155 @@ func BuildRequest(body shared.M, protocol, model, level string, catalog *ToolCat
 				}
 				c = shared.M{"type": "tool", "name": name}
 			}
-			if parallel != nil && shared.Str(c["type"]) != "none" {
-				c["disable_parallel_tool_use"] = !shared.Truth(parallel)
+			if parallel != nil {
+				allowed, ok := parallel.(bool)
+				if !ok {
+					return nil, fault.Invalid("parallel_tool_calls 必须为布尔值")
+				}
+				if c["type"] != "none" {
+					c["disable_parallel_tool_use"] = !allowed
+				}
 			}
-			if len(tools) > 0 {
-				request["tool_choice"] = c
-			}
+			request["tool_choice"] = c
 		}
 		format := shared.Obj(shared.First(body["response_format"], shared.Obj(body["text"])["format"]))
 		if len(format) > 0 && shared.Str(format["type"]) != "text" {
 			if shared.Str(format["type"]) != "json_schema" {
 				return nil, fault.Invalid("上游只转换 json_schema 结构化输出")
 			}
-			request["output_config"] = shared.M{"format": shared.M{"type": "json_schema", "schema": shared.First(shared.Obj(format["json_schema"])["schema"], format["schema"])}}
+			jsonSchema := shared.Obj(format["json_schema"])
+			if value := shared.First(jsonSchema["strict"], format["strict"]); value != nil {
+				strict, ok := value.(bool)
+				if !ok {
+					return nil, fault.Invalid("JSON Schema 的 strict 必须为布尔值")
+				}
+				strictJSONOutput = strict
+			}
+			request["output_config"] = shared.M{"format": shared.M{"type": "json_schema", "schema": shared.First(jsonSchema["schema"], format["schema"])}}
 		}
 	}
-	upstreamSystem, e := upstreamSystemBlocks(system, template)
-	if e != nil {
-		return nil, e
+	if purpose == ForInference && strictJSONOutput && (model == ModelGLM53Flash || model == ModelGLM54) {
+		return nil, &fault.Failure{Status: 400, Kind: "invalid", Code: "unsupported_response_format", Message: "模型 " + model + " 的上游接口无法保证输出符合指定的 JSON Schema", LocalOnly: true}
 	}
-	request["system"] = upstreamSystem
+	prepared := &PreparedRequest{Body: request}
+	if instructions.Used {
+		prepared.Compatibility = append(prepared.Compatibility, "instruction-roles-and-scope-approximated")
+	}
+	if err := prepared.applyModelThinking(level); err != nil {
+		return nil, err
+	}
+	required, err := prepared.adaptToolChoice()
+	if err != nil {
+		return nil, err
+	}
+	if required {
+		system = append(system, shared.M{"type": "text", "text": "For your next response, call at least one of the tools provided for this request using its declared input schema."})
+	}
+	if protocol == "anthropic" && (model == ModelGLM53Flash || model == ModelGLM54) {
+		for _, tool := range shared.Arr(request["tools"]) {
+			if shared.Obj(tool)["type"] == "mcp_toolset" {
+				return nil, &fault.Failure{Status: 400, Kind: "invalid", Code: "unsupported_mcp_toolset", Message: "模型 " + model + " 的上游 Messages 接口不支持原生 mcp_toolset"}
+			}
+		}
+	}
+	if err := prepared.applySystemTemplate(system, template); err != nil {
+		return nil, err
+	}
 	request["model"], request["stream"] = model, true
-	if request["max_tokens"] == nil {
-		request["max_tokens"] = 128000
+	if value, present := request["max_tokens"]; present {
+		limit, ok := positiveRequestLimit(value)
+		if !ok || limit > MaxOutputTokens {
+			return nil, fault.Invalid(fmt.Sprintf("输出 Token 上限必须是 1 到 %d 之间的整数", MaxOutputTokens))
+		}
+		request["max_tokens"] = limit
+	} else {
+		request["max_tokens"] = MaxOutputTokens
 	}
-	if len(shared.Arr(request["messages"])) == 0 {
+	messages := shared.Arr(request["messages"])
+	if len(messages) == 0 {
 		return nil, fault.Invalid("messages/input 不能为空")
 	}
-	if request["thinking"] == nil {
-		request["thinking"] = shared.M{"type": "enabled"}
+	if err := validateToolHistory(messages, purpose); err != nil {
+		return nil, err
 	}
-	if level != "" && shared.Str(shared.Obj(request["thinking"])["type"]) != "disabled" {
-		output := shared.Clone(shared.Obj(request["output_config"]))
-		if output["effort"] == nil {
-			output["effort"] = level
+	return prepared, nil
+}
+
+func (p *PreparedRequest) applyModelThinking(level string) error {
+	raw := p.Body["thinking"]
+	thinking := shared.Obj(raw)
+	if thinking["type"] == "disabled" || level == "none" {
+		// GLM requires thinking. Replace the disabled configuration as a unit
+		// so a client budget cannot override the lowest supported effort.
+		thinking, level = nil, "low"
+		p.Compatibility = append(p.Compatibility, "reasoning-none-mapped-to-low")
+	} else {
+		switch raw.(type) {
+		case nil, string, bool:
+		case shared.M:
+			if thinking["type"] != "enabled" && thinking["type"] != "adaptive" && !(thinking["type"] == nil && thinking["enabled"] == true) {
+				return fault.Invalid("thinking.type 仅支持 enabled、adaptive 或 disabled")
+			}
+		default:
+			return fault.Invalid("thinking 必须为对象、布尔值或思考档位")
 		}
-		request["output_config"] = output
 	}
-	return request, nil
+	thinking = shared.Merge(thinking, shared.M{"type": "enabled"})
+	delete(thinking, "enabled")
+	p.Body["thinking"] = thinking
+	if level != "" {
+		p.Body["output_config"] = shared.Merge(shared.Obj(p.Body["output_config"]), shared.M{"effort": level})
+	}
+	return nil
+}
+
+// GLM accepts auto alongside thinking. Limit a named choice to its declared
+// definition and tell the model a call is required for this response.
+func (p *PreparedRequest) adaptToolChoice() (bool, error) {
+	raw := p.Body["tool_choice"]
+	if raw == nil {
+		return false, nil
+	}
+	choice := shared.Obj(raw)
+	if kind, ok := raw.(string); ok {
+		choice = shared.M{"type": kind}
+	}
+	if v, present := choice["disable_parallel_tool_use"]; present {
+		if _, ok := v.(bool); !ok {
+			return false, fault.Invalid("disable_parallel_tool_use 必须为布尔值")
+		}
+	}
+	tools := shared.Arr(p.Body["tools"])
+	hasTools := len(tools) > 0 || len(shared.Arr(p.Body["mcp_servers"])) > 0
+	switch choice["type"] {
+	case "auto", "none":
+		p.noToolCalls = choice["type"] == "none"
+		if hasTools {
+			p.Body["tool_choice"] = choice
+		} else {
+			delete(p.Body, "tool_choice")
+		}
+		return false, nil
+	case "any", "required":
+		if !hasTools {
+			return false, fault.Invalid("强制工具调用需要至少一个已声明的工具")
+		}
+	case "tool":
+		name, _ := choice["name"].(string)
+		i := slices.IndexFunc(tools, func(t any) bool { return shared.Obj(t)["name"] == name })
+		if name == "" || i < 0 {
+			return false, fault.Invalid("tool_choice 未匹配到已声明的工具")
+		}
+		p.selectedTool = name
+		p.Body["tools"] = []any{tools[i]}
+		// A legacy MCP server can expose tools even without a toolset.
+		delete(p.Body, "mcp_servers")
+	default:
+		return false, fault.Invalid("tool_choice 仅支持 auto、none、any、required 或指定工具")
+	}
+	auto := shared.M{"type": "auto"}
+	shared.CopyFields(auto, choice, "disable_parallel_tool_use")
+	p.Body["tool_choice"] = auto
+	p.Compatibility = append(p.Compatibility, "required-tool-choice-mapped-to-auto")
+	return true, nil
 }

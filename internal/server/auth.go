@@ -104,8 +104,17 @@ func ipAllowed(ip string, patterns []any) bool {
 	return false
 }
 
-func (a *App) gatewayKey(ctx context.Context, hash string) (shared.M, error) {
-	rows, err := storage.QueryContext(ctx, a.db, "SELECT "+apiKeyColumns+" FROM keys WHERE key_hash=?", hash)
+func (a *App) gatewayKey(ctx context.Context, hash, accountID string, chain []any) (shared.M, error) {
+	query := "SELECT " + apiKeyColumns
+	var args []any
+	if accountID != "" {
+		// Read the key and the selected account's live group membership in one snapshot.
+		query += ", EXISTS (SELECT 1 FROM accounts a JOIN groups g ON " + schedulingAccountMember +
+			" WHERE a.id=? AND g.enabled=1 AND " + schedulingGroupFilter(chain) + ") AS account_in_scope"
+		args = append(args, accountID)
+		args = append(args, chain...)
+	}
+	rows, err := storage.QueryContext(ctx, a.db, query+" FROM keys WHERE key_hash=?", append(args, hash)...)
 	if err != nil {
 		return nil, err
 	}
@@ -118,33 +127,11 @@ func (a *App) gatewayKey(ctx context.Context, hash string) (shared.M, error) {
 func (a *App) authenticate(r *http.Request) (shared.M, *fault.Failure) {
 	secret := bearer(r)
 	if secret == "" {
-		return nil, &fault.Failure{Status: 401, Code: "invalid_api_key", Message: "缺少 API 密钥"}
+		return nil, keyDenied(401, "invalid_api_key", "缺少 API 密钥")
 	}
-	ctx := r.Context()
-	k, err := a.gatewayKey(ctx, shared.Hash(secret))
-	if err != nil {
-		switch {
-		case err == sql.ErrNoRows:
-			return nil, &fault.Failure{Status: 401, Code: "invalid_api_key", Message: "无效密钥"}
-		case ctx.Err() != nil:
-			return nil, &fault.Failure{Kind: "canceled", Code: "canceled", Message: "请求已取消"}
-		default:
-			a.log.Printf("read gateway API key: %v", err)
-			return nil, &fault.Failure{Kind: "exhausted", Code: "gateway_storage_unavailable", Message: "暂时无法读取 API 密钥", RetryAfter: time.Second}
-		}
-	}
-	if !shared.Truth(k["enabled"]) {
-		return nil, &fault.Failure{Status: 403, Code: "invalid_api_key", Message: "密钥已禁用"}
-	}
-	if shared.Truth(k["expires_at"]) && shared.Integer(k["expires_at"]) < shared.NowMS() {
-		return nil, &fault.Failure{Status: 403, Code: "invalid_api_key", Message: "密钥已过期"}
-	}
-	if k["quota_limit"] != nil && shared.Num(k["used_units"]) >= shared.Num(k["quota_limit"]) {
-		return nil, &fault.Failure{Status: 429, Code: "quota_exceeded", Message: "密钥配额已用尽"}
-	}
-	ips := shared.Arr(shared.Parse(k["ip_whitelist"], nil))
-	if len(ips) > 0 && !ipAllowed(a.ip(r), ips) {
-		return nil, &fault.Failure{Status: 403, Code: "ip_not_allowed", Message: "IP 不在白名单"}
+	k, failure := a.authorizedKey(r.Context(), shared.Hash(secret), a.ip(r), "", nil)
+	if failure != nil {
+		return nil, failure
 	}
 	now := shared.NowMS()
 	cutoff := now - apiKeyLastUsedInterval.Milliseconds()
@@ -154,43 +141,116 @@ func (a *App) authenticate(r *http.Request) (shared.M, *fault.Failure) {
 	return k, nil
 }
 
-func (a *App) modelAllowed(k shared.M, model string) bool {
+func keyDenied(status int, code, message string) *fault.Failure {
+	return &fault.Failure{Kind: "key_denied", LocalOnly: true, Status: status, Code: code, Message: message}
+}
+
+func (a *App) authorizedKey(ctx context.Context, hash, ip, accountID string, chain []any) (shared.M, *fault.Failure) {
+	k, err := a.gatewayKey(ctx, hash, accountID, chain)
+	if err != nil {
+		switch {
+		case err == sql.ErrNoRows:
+			return nil, keyDenied(401, "invalid_api_key", "无效密钥")
+		case ctx.Err() != nil:
+			return nil, &fault.Failure{Kind: "canceled", Code: "canceled", Message: "请求已取消", LocalOnly: true}
+		default:
+			a.log.Printf("read gateway API key: %v", err)
+			return nil, gatewayStorageUnavailable("暂时无法读取 API 密钥")
+		}
+	}
+	if !shared.Truth(k["enabled"]) {
+		return nil, keyDenied(403, "invalid_api_key", "密钥已禁用")
+	}
+	if shared.Truth(k["expires_at"]) && shared.Integer(k["expires_at"]) <= shared.NowMS() {
+		return nil, keyDenied(403, "invalid_api_key", "密钥已过期")
+	}
+	ips := shared.Arr(shared.Parse(k["ip_whitelist"], nil))
+	if len(ips) > 0 && !ipAllowed(ip, ips) {
+		return nil, keyDenied(403, "ip_not_allowed", "IP 不在白名单")
+	}
+	return k, nil
+}
+
+func keyQuotaFailure(k shared.M) *fault.Failure {
+	if k["quota_limit"] != nil && shared.Integer(k["used_units"]) >= shared.Integer(k["quota_limit"]) {
+		return keyDenied(429, "quota_exceeded", "密钥配额已用尽")
+	}
+	return nil
+}
+
+func (a *App) authorizeDispatch(ctx context.Context, o inferOptions, accountID string) *fault.Failure {
+	chain, _ := shared.Parse(o.Key["group_order"], nil).([]any)
+	k, failure := a.authorizedKey(ctx, o.KeyHash, o.IP, accountID, chain)
+	if failure != nil {
+		return failure
+	}
+	if k["id"] != o.Key["id"] || k["group_order"] != o.Key["group_order"] {
+		return keyDenied(403, "key_scope_changed", "密钥授权范围已变更，请重新发起请求")
+	}
+	if !modelAllowed(k, o.Model, shared.Obj(a.configValue("aliases"))) {
+		return keyDenied(403, "model_not_allowed", "模型不在该密钥白名单")
+	}
+	if failure := keyQuotaFailure(k); failure != nil {
+		return failure
+	}
+	if !shared.Truth(k["account_in_scope"]) {
+		return &fault.Failure{Kind: "account_unavailable", Code: "account_scope_changed", Message: "已选账号已不在当前授权分组内", LocalOnly: true}
+	}
+	return nil
+}
+
+func modelAllowed(k shared.M, model string, aliases shared.M) bool {
+	if wire.CanonicalModel(model) == "" {
+		return false
+	}
 	list := shared.Arr(shared.Parse(k["model_whitelist"], nil))
 	if len(list) == 0 {
 		return true
 	}
 	for _, v := range list {
-		if strings.EqualFold(a.resolveModel(shared.Str(v)), model) {
+		if strings.EqualFold(resolveModel(shared.Str(v), aliases), model) {
 			return true
 		}
 	}
 	return false
 }
 
-func (a *App) resolveModel(s string) string {
+func resolveModel(s string, aliases shared.M) string {
 	s = strings.TrimSpace(s)
+	if s == "" {
+		return wire.ModelGLM53Flash
+	}
 	s = wire.ModelSuffix.ReplaceAllString(s, "")
-	for alias, v := range shared.Obj(a.configValue("aliases")) {
-		if strings.EqualFold(alias, s) {
-			return shared.Str(v)
+	if id := wire.CanonicalModel(s); id != "" {
+		return id
+	}
+	if target, ok := aliases[s]; ok {
+		return wire.CanonicalModel(shared.Str(target))
+	}
+	// Keep case-insensitive lookups deterministic when an old configuration
+	// contains multiple spellings. An exact spelling above always takes priority.
+	var match string
+	for alias := range aliases {
+		if strings.EqualFold(alias, s) && (match == "" || alias < match) {
+			match = alias
 		}
 	}
-	if s == "" {
-		return "GLM-5.3-Flash"
+	if match != "" {
+		return wire.CanonicalModel(shared.Str(aliases[match]))
 	}
-	return s
+	return ""
 }
 
-func (a *App) effectiveEffort(b, k shared.M) string {
-	if v := settings.Effort(b); v != "" {
-		return v
+func (a *App) effectiveEffort(b, k shared.M) (string, error) {
+	if v, err := settings.Effort(b); v != "" || err != nil {
+		return v, err
 	}
 	if v := shared.Str(k["default_level"]); settings.ValidLevel(v) {
-		return v
+		return v, nil
 	}
 	v := shared.Str(a.configValue("default_reasoning_level"))
 	if settings.ValidLevel(v) {
-		return v
+		return v, nil
 	}
-	return ""
+	return "low", nil
 }

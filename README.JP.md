@@ -112,7 +112,7 @@ SDK 検証を利用する場合は [Docker の検証ランタイム（中国語�
 | OpenAI Base URL | `http://127.0.0.1:6780/v1` |
 | Anthropic Base URL | `http://127.0.0.1:6780` |
 | API キー | 管理画面で作成したゲートウェイのキー |
-| モデル | 例：`glm-flash`。利用可能なモデルは `/v1/models` を参照 |
+| モデル | `/v1/models` が返すモデル ID を指定（例：`GLM-5.3-Flash`） |
 
 リクエスト例。`YOUR_API_KEY` をゲートウェイのキーに置き換えてください。
 
@@ -120,7 +120,7 @@ SDK 検証を利用する場合は [Docker の検証ランタイム（中国語�
 curl http://127.0.0.1:6780/v1/chat/completions \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"glm-flash","messages":[{"role":"user","content":"こんにちは"}]}'
+  -d '{"model":"GLM-5.3-Flash","messages":[{"role":"user","content":"こんにちは"}]}'
 ```
 
 ## 詳細ドキュメント

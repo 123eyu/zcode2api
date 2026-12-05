@@ -3,6 +3,7 @@ package protocol
 import (
 	_ "embed"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"zcode2api/internal/server/fault"
 	"zcode2api/internal/server/shared"
@@ -83,7 +84,20 @@ func (t SystemTemplate) QuerySource() string {
 	return "main_turn"
 }
 
-func upstreamSystemBlocks(client []any, template SystemTemplate) ([]any, error) {
+// Only the TTL may change when combining cache controls. Preserve other
+// attributes, such as scope, when comparing the two policies.
+func fiveMinuteCacheControl(value any) shared.M {
+	control := shared.Obj(value)
+	if control["type"] != "ephemeral" {
+		return nil
+	}
+	if ttl, present := control["ttl"]; present && ttl != "5m" && ttl != "1h" {
+		return nil
+	}
+	return shared.Merge(control, shared.M{"ttl": "5m"})
+}
+
+func (p *PreparedRequest) applySystemTemplate(client []any, template SystemTemplate) error {
 	prefix := zcodeRelease.MainSystem
 	if template.SessionType() == "subagent" {
 		// Identity is fixed; disabling every optional section leaves an empty body.
@@ -94,34 +108,50 @@ func upstreamSystemBlocks(client []any, template SystemTemplate) ([]any, error) 
 	}
 	system := append(append([]any{}, prefix...), client...)
 	if len(system) == len(prefix) {
-		return system, nil
+		p.Body["system"] = system
+		return nil
 	}
 	mergeAt := len(prefix) - 1
 	texts := []string{}
 	var control any
+	shortenedTTL := false
 	for _, value := range system[mergeAt:] {
 		block := shared.Obj(value)
 		if shared.Str(block["type"]) != "text" {
-			return nil, fault.Invalid("系统前缀之后仅支持普通 text 系统块")
+			return fault.Invalid("系统前缀之后仅支持普通 text 系统块")
 		}
 		for key := range block {
 			if key != "type" && key != "text" && key != "cache_control" {
-				return nil, fault.Invalid("系统块存在无法合并的字段")
+				return fault.Invalid("系统块存在无法合并的字段")
 			}
 		}
 		if text := shared.Str(block["text"]); template.Mode != TemplateSubagent || text != "" {
 			texts = append(texts, text)
 		}
-		if block["cache_control"] != nil {
-			if control != nil && shared.JSON(control) != shared.JSON(block["cache_control"]) {
-				return nil, fault.Invalid("不能保留多个不同的 system 缓存策略")
-			}
-			control = block["cache_control"]
+		next := block["cache_control"]
+		if next == nil {
+			continue
 		}
+		if control == nil || reflect.DeepEqual(control, next) {
+			control = next
+			continue
+		}
+		// The fixed template has one caller-controlled breakpoint. Never
+		// extend a short-lived segment to the longer requested lifetime.
+		short := fiveMinuteCacheControl(control)
+		if short == nil || !reflect.DeepEqual(short, fiveMinuteCacheControl(next)) {
+			return fault.Invalid("不能保留多个不同的 system 缓存策略")
+		}
+		shortenedTTL = shortenedTTL || shared.Obj(control)["ttl"] == "1h" || shared.Obj(next)["ttl"] == "1h"
+		control = short
 	}
 	last := shared.M{"type": "text", "text": strings.Join(texts, "\n\n")}
 	if control != nil {
 		last["cache_control"] = control
 	}
-	return append(system[:mergeAt], last), nil
+	p.Body["system"] = append(system[:mergeAt], last)
+	if shortenedTTL {
+		p.Compatibility = append(p.Compatibility, "system-cache-ttl-mapped-to-5m")
+	}
+	return nil
 }

@@ -121,8 +121,11 @@ func (a *App) captchaHeaders(parent context.Context, account shared.M, purpose s
 }
 
 func (a *App) attachCaptchaTicket(ctx context.Context, verification *captchaVerification, pool *captchaTicketPool, ticket captchaTicket) *fault.Failure {
-	if ticket.scope != pool.scope || !a.captchaScopeCurrent(ctx, ticket.scope) {
+	if ticket.scope != pool.scope {
 		return captchasdk.CaptchaScopeChanged()
+	}
+	if failure := a.checkCaptchaScope(ctx, ticket.scope); failure != nil {
+		return failure
 	}
 	a.captcha.mu.Lock()
 	current := a.captcha.scenes[ticket.scope.sceneKey]

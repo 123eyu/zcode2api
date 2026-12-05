@@ -30,18 +30,18 @@ func ApiResponseFailure(r ApiResult) *Failure {
 	return Classify(ProviderFailure(r.JSON, r.Status, r.Header.Get("Retry-After")))
 }
 
-func ProviderFailure(v shared.M, status int, retry string) *Failure {
+func ProviderFailure(v shared.M, status int, retry string, secrets ...string) *Failure {
 	e := shared.Obj(v["error"])
 	f := &Failure{Status: status, RetryAfter: RetryAfter(retry, time.Now())}
 	for _, value := range []any{e["code"], v["code"], e["type"], "upstream_http_error"} {
 		if code := strings.TrimSpace(shared.Str(value)); code != "" {
-			f.Code = code
+			f.Code = redactSecrets(code, secrets)
 			break
 		}
 	}
 	for _, value := range []any{e["message"], e["msg"], v["msg"], v["message"], fmt.Sprintf("上游 HTTP %d", status)} {
 		if message := strings.TrimSpace(shared.Str(value)); message != "" {
-			f.Message = message
+			f.Message = redactSecrets(message, secrets)
 			break
 		}
 	}
@@ -50,11 +50,14 @@ func ProviderFailure(v shared.M, status int, retry string) *Failure {
 }
 
 func UpstreamHTTPFailure(res *http.Response, body []byte) *Failure {
-	v := shared.Obj(shared.Parse(string(body), nil))
-	f := ProviderFailure(v, res.StatusCode, res.Header.Get("Retry-After"))
-	f.Detail["body"] = FailureBody(string(body))
+	return ParsedHTTPFailure(res, body, shared.Obj(shared.Parse(string(body), nil)))
+}
+
+func ParsedHTTPFailure(res *http.Response, body []byte, v shared.M, secrets ...string) *Failure {
+	f := ProviderFailure(v, res.StatusCode, res.Header.Get("Retry-After"), secrets...)
+	f.Detail["body"] = FailureBody(string(body), secrets...)
 	f.Detail["http_status"] = res.StatusCode
-	f.Detail["response_headers"] = FailureResponseHeaders(res.Header)
+	f.Detail["response_headers"] = FailureResponseHeaders(res.Header, secrets...)
 	if res.StatusCode == http.StatusProxyAuthRequired {
 		f.Kind, f.Code, f.Message, f.Retryable = "network", "proxy_auth_failed", "代理鉴权失败", true
 		return f

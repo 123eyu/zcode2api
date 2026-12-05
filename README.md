@@ -112,7 +112,7 @@ docker compose up -d
 | OpenAI Base URL | `http://127.0.0.1:6780/v1` |
 | Anthropic Base URL | `http://127.0.0.1:6780` |
 | API Key | 控制台生成的网关密钥 |
-| 模型 | 例如 `glm-flash`；可用模型见 `/v1/models` |
+| 模型 | 填写 `/v1/models` 返回的模型 ID，例如 `GLM-5.3-Flash` |
 
 请求示例，将 `YOUR_API_KEY` 替换为网关密钥：
 
@@ -120,7 +120,7 @@ docker compose up -d
 curl http://127.0.0.1:6780/v1/chat/completions \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"glm-flash","messages":[{"role":"user","content":"你好"}]}'
+  -d '{"model":"GLM-5.3-Flash","messages":[{"role":"user","content":"你好"}]}'
 ```
 
 ## 详细文档

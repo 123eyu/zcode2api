@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	wire "zcode2api/internal/server/protocol"
 	routing "zcode2api/internal/server/proxy"
 	"zcode2api/internal/server/shared"
 )
@@ -18,6 +19,24 @@ const DefaultBalancePollInterval = 30
 const DefaultUsageLogRetentionDays = 30
 
 const EditableSettings = "poll_interval_sec poll_jitter_sec poll_concurrency daily_claim_enabled daily_claim_time conversation_affinity_minutes usage_log_retention_days default_reasoning_level aliases retry http outbound_proxy github_update_mirror zcode_template_mode zcode_subagent_template zcode_subagent_insert_enabled zcode_subagent_harness_enabled zcode_subagent_files_enabled zcode_subagent_comments_enabled zcode_subagent_finishing_work_enabled zcode_subagent_memory_notes_enabled"
+
+// Release model names always resolve to themselves. Discard retired defaults
+// from older settings while retaining explicit aliases with supported targets.
+func modelAliases(saved shared.M) shared.M {
+	out := shared.M{"glm-flash": wire.ModelGLM53Flash}
+	for _, id := range wire.SupportedModels() {
+		out[strings.ToLower(id)] = id
+	}
+	for name, value := range saved {
+		name = strings.TrimSpace(name)
+		target := wire.CanonicalModel(shared.Str(value))
+		if name == "" || target == "" || wire.CanonicalModel(name) != "" {
+			continue
+		}
+		out[name] = target
+	}
+	return out
+}
 
 func defaults() shared.M {
 	return shared.M{
@@ -32,7 +51,7 @@ func defaults() shared.M {
 		"usage_log_retention_days": DefaultUsageLogRetentionDays,
 		"github_update_mirror":     "",
 		"retry":                    shared.M{"rate_limit_retry_interval_ms": 1000, "max_attempts": 10, "base_delay_ms": 2000, "backoff_factor": 2, "max_delay_ms": 60000, "jitter": true, "busy_wait_sec": 60, "total_budget_ms": 120000, "min_request_window_sec": 60},
-		"aliases":                  shared.M{"glm-flash": "GLM-5.3-Flash", "glm-5.3-flash": "GLM-5.3-Flash", "glm-5.3": "GLM-5.3", "glm-5.4": "GLM-5.4", "glm-5.5": "GLM-5.5"}, "bind_public": false, "proxy_url": "", "outbound_proxy": routing.ProxyDefaults(), "trust_proxy": false, "admin_bind_public": false,
+		"aliases":                  modelAliases(nil), "bind_public": false, "proxy_url": "", "outbound_proxy": routing.ProxyDefaults(), "trust_proxy": false, "admin_bind_public": false,
 	}
 }
 
@@ -49,17 +68,18 @@ func MigrateTemplateSettings(cfg shared.M) {
 	}
 }
 
-func DeepMerge(base, over shared.M, unknown bool) shared.M {
+func mergeConfig(base, over shared.M) shared.M {
 	out := shared.Clone(base)
 	for k, v := range over {
-		b, ok := base[k]
-		if !ok && !unknown {
+		current, known := base[k]
+		if !known {
 			continue
 		}
-		if _, ok := b.(map[string]any); ok {
-			if _, ok := v.(map[string]any); ok {
-				out[k] = DeepMerge(shared.Obj(b), shared.Obj(v), k == "aliases")
-				continue
+		if k == "aliases" {
+			v = modelAliases(shared.Obj(v))
+		} else if nested, ok := current.(shared.M); ok {
+			if fields, ok := v.(shared.M); ok {
+				v = mergeConfig(nested, fields)
 			}
 		}
 		out[k] = v
@@ -69,8 +89,10 @@ func DeepMerge(base, over shared.M, unknown bool) shared.M {
 
 func MergeOverride(key string, current, override any) any {
 	switch key {
+	case "aliases":
+		return modelAliases(shared.Obj(override))
 	case "http", "retry", "outbound_proxy":
-		return DeepMerge(shared.Obj(current), shared.Obj(override), false)
+		return mergeConfig(shared.Obj(current), shared.Obj(override))
 	default:
 		return override
 	}
@@ -84,7 +106,9 @@ func KnownConfig(base, over shared.M) shared.M {
 		if !exists {
 			continue
 		}
-		if nested, ok := field.(map[string]any); ok && key != "aliases" {
+		if key == "aliases" {
+			value = modelAliases(shared.Obj(value))
+		} else if nested, ok := field.(map[string]any); ok {
 			value = KnownConfig(nested, shared.Obj(value))
 		}
 		out[key] = value
@@ -101,7 +125,7 @@ func Load(root, data string) (shared.M, error) {
 			return nil, fmt.Errorf("config.json 解析失败: %w", e)
 		}
 		MigrateTemplateSettings(c)
-		cfg = DeepMerge(cfg, c, false)
+		cfg = mergeConfig(cfg, c)
 		// Preserve proxy_url deployments without overriding the new enable switch.
 		if _, present := c["outbound_proxy"]; !present && shared.Str(cfg["proxy_url"]) != "" {
 			cfg["outbound_proxy"] = shared.Merge(routing.ProxyDefaults(), shared.M{"enabled": true, "urls": []any{cfg["proxy_url"]}})

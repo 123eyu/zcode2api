@@ -112,7 +112,7 @@ Configure settings in the web console, or copy `config.example.json` to `config.
 | OpenAI Base URL | `http://127.0.0.1:6780/v1` |
 | Anthropic Base URL | `http://127.0.0.1:6780` |
 | API key | The gateway key created in the console |
-| Model | For example, `glm-flash`; see `/v1/models` for available models |
+| Model | Use a model ID returned by `/v1/models`, such as `GLM-5.3-Flash` |
 
 Example request; replace `YOUR_API_KEY` with your gateway key:
 
@@ -120,7 +120,7 @@ Example request; replace `YOUR_API_KEY` with your gateway key:
 curl http://127.0.0.1:6780/v1/chat/completions \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"glm-flash","messages":[{"role":"user","content":"Hello"}]}'
+  -d '{"model":"GLM-5.3-Flash","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
 ## Detailed documentation

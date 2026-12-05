@@ -3,8 +3,8 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -105,6 +105,42 @@ func (a *App) updateAccountPlacement(ctx context.Context, id string, fields, bod
 }
 
 func (a *App) tokens(id string) map[string]string { return a.accountTokens(a.account(id)) }
+
+func (a *App) currentAccountCredential(ctx context.Context, id string, requireActive bool) (shared.M, string, *fault.Failure) {
+	rows, err := storage.QueryContext(ctx, a.db, "SELECT id,status,enc_tokens,device_mid,proxy_url FROM accounts WHERE id=?", id)
+	account := firstRow(rows)
+	switch {
+	case err != nil:
+		if ctx.Err() != nil {
+			return nil, "", &fault.Failure{Kind: "canceled", Code: "canceled", Message: "请求已取消", LocalOnly: true}
+		}
+		a.log.Printf("read account credential for %s: %v", id, err)
+		return nil, "", gatewayStorageUnavailable("暂时无法读取账号凭据")
+	case account == nil:
+		return nil, "", &fault.Failure{Kind: "account_unavailable", Code: "account_removed", Message: "已选账号已删除", LocalOnly: true}
+	case account["status"] == "disabled" || account["status"] == "needs_relogin" || requireActive && account["status"] != "active":
+		return nil, "", &fault.Failure{Kind: "account_unavailable", Code: "account_inactive", Message: "已选账号当前不可用", LocalOnly: true}
+	}
+	token, failure := a.decodeInferenceJWT(shared.Str(account["enc_tokens"]))
+	return account, token, failure
+}
+
+func (a *App) decodeInferenceJWT(stored string) (string, *fault.Failure) {
+	var credentials struct {
+		JWT string `json:"zcode_jwt"`
+	}
+	if err := json.Unmarshal([]byte(stored), &credentials); err != nil {
+		return "", &fault.Failure{Kind: "account_unavailable", Code: "account_credential_invalid", Message: "本地推理凭据格式无效", LocalOnly: true}
+	}
+	token, err := accountdata.Decrypt(credentials.JWT, a.secret)
+	if err != nil {
+		return "", &fault.Failure{Kind: "account_unavailable", Code: "account_credential_invalid", Message: "无法解密本地推理凭据", LocalOnly: true}
+	}
+	if strings.TrimSpace(token) == "" {
+		return "", &fault.Failure{Kind: "account_unavailable", Code: "account_credential_missing", Message: "账号缺少推理凭据", LocalOnly: true}
+	}
+	return token, nil
+}
 
 func (a *App) accountTokens(r shared.M) map[string]string {
 	out := map[string]string{}
@@ -239,17 +275,10 @@ func (a *App) fetchBalanceUpstream(ctx context.Context, r shared.M) (shared.M, e
 			continue
 		}
 		balances = append(balances, b)
-		added := false
-		for _, c := range shared.Arr(b["capabilities"]) {
-			if s, ok := strings.CutPrefix(shared.Str(c), "model:"); ok {
-				if !shared.Contains(caps, s) {
-					caps = append(caps, s)
-				}
-				added = true
+		for _, model := range accountdata.BucketModels(b) {
+			if !shared.Contains(caps, model) {
+				caps = append(caps, model)
 			}
-		}
-		if !added && shared.Truth(b["show_name"]) && !shared.Contains(caps, shared.Str(b["show_name"])) {
-			caps = append(caps, b["show_name"])
 		}
 	}
 	out["plans"], out["balances"], out["capabilities"] = plans, balances, caps
@@ -264,11 +293,7 @@ func (a *App) applyBalance(r, b shared.M, snapshot bool) bool {
 	a.balances.applyMu.Lock()
 	defer a.balances.applyMu.Unlock()
 	r = a.account(id)
-	if r == nil || r["status"] == "disabled" || !a.balanceResultCurrent(r, b) {
-		return false
-	}
-	sequence := uint64(shared.Integer(b["_balance_sequence"]))
-	if sequence > 0 && sequence < a.balances.applied[id] {
+	if r == nil || r["status"] == "disabled" || !a.canApplyBalanceLocked(r, b) {
 		return false
 	}
 	fields := shared.M{"status": "active", "zcode_jwt_last_ok_at": shared.NowMS(), "last_ok_at": shared.NowMS(), "fail_streak": 0, "last_error": nil, "capabilities": b["capabilities"], "last_balance": b["raw"], "card_expires_at": nil}
@@ -291,16 +316,17 @@ func (a *App) applyBalance(r, b shared.M, snapshot bool) bool {
 			return false
 		}
 	}
-	if sequence > 0 {
-		if a.balances.applied == nil {
-			a.balances.applied = map[string]uint64{}
-		}
-		a.balances.applied[id] = sequence
-	}
+	a.balances.markAppliedLocked(id, b)
 	a.mu.Lock()
-	if s := a.states[id]; s != nil {
-		if accountdata.RemainingBalance(accountdata.BalancePayload(b["raw"]), shared.NowMS()) > 0 {
+	if s := a.states[id]; s != nil && (s.QuotaExhausted || len(s.exhaustedModels) > 0) {
+		data, now := accountdata.BalancePayload(b["raw"]), shared.NowMS()
+		if accountdata.RemainingBalance(data, now) > 0 {
 			s.QuotaExhausted = false
+		}
+		for model := range s.exhaustedModels {
+			if accountdata.RemainingForModel(data, model, now) > 0 {
+				delete(s.exhaustedModels, model)
+			}
 		}
 	}
 	a.notifyAvailableLocked()
@@ -314,7 +340,6 @@ func (a *App) applyBalance(r, b shared.M, snapshot bool) bool {
 }
 
 func (a *App) verify(ctx context.Context, r shared.M) (shared.M, error) {
-	id := shared.Str(r["id"])
 	if r["status"] == "disabled" {
 		return shared.M{"ok": false, "status": "disabled", "reason": "账号已停用"}, nil
 	}
@@ -332,32 +357,7 @@ func (a *App) verify(ctx context.Context, r shared.M) (shared.M, error) {
 		}
 		return shared.M{"ok": false, "status": "unverified", "reason": "缺少可用凭据"}, nil
 	}
-	bal, e := a.fetchBalanceFresh(ctx, r)
-	if e != nil {
-		return nil, e
-	}
-	if shared.Truth(bal["ok"]) {
-		if !a.applyBalance(r, bal, true) {
-			return shared.M{"ok": false, "status": a.account(id)["status"], "reason": "账号已更新，请重新验证"}, nil
-		}
-		publicBalance := shared.Clone(bal)
-		delete(publicBalance, "_balance_scope")
-		delete(publicBalance, "_balance_generation")
-		delete(publicBalance, "_balance_sequence")
-		return shared.M{"ok": true, "status": "active", "balance": publicBalance}, nil
-	}
-	status := "cooldown"
-	if shared.Str(r["status"]) == "unverified" {
-		status = "unverified"
-	}
-	if shared.Truth(bal["authFailed"]) {
-		status = "needs_relogin"
-	}
-	reason := shared.Str(shared.Fallback(bal["reason"], fmt.Sprintf("balance HTTP %v", bal["httpStatus"])))
-	if !a.updateAccountStatusIfCurrent(r, bal, shared.M{"status": status, "last_error": reason, "fail_streak": shared.Integer(r["fail_streak"]) + 1}) {
-		return shared.M{"ok": false, "status": a.account(id)["status"], "reason": "账号已更新，请重新验证"}, nil
-	}
-	return shared.M{"ok": false, "status": status, "reason": reason}, nil
+	return a.checkAccountBalance(ctx, r, true)
 }
 
 func (a *App) accountOverview(ctx context.Context, now int64) shared.M {

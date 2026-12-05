@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"maps"
 	"regexp"
 	"strings"
 	"zcode2api/internal/server/shared"
@@ -291,95 +292,83 @@ func (c *zcodePromptCleaner) content(value any) (any, bool) {
 		c.stopped = true
 		return value, false
 	}
-	out := make([]any, 0, len(list))
-	changed := false
-	for _, item := range list {
+	out := []any{}
+	start := 0
+	for i, item := range list {
 		block := shared.Obj(item)
 		kind := shared.Str(block["type"])
 		text, ok := block["text"].(string)
 		if !ok || (kind != "text" && kind != "input_text" && kind != "output_text") {
 			c.stopped = true
-			out = append(out, item)
 			continue
 		}
 		cleaned := c.text(text)
 		if cleaned == text {
-			out = append(out, item)
 			continue
 		}
-		changed = true
+		out = append(out, list[start:i]...)
+		start = i + 1
 		if cleaned != "" {
-			copy := shared.Clone(block)
-			copy["text"] = cleaned
-			out = append(out, copy)
+			out = append(out, shared.Merge(block, shared.M{"text": cleaned}))
 		}
 	}
-	if !changed {
+	if start == 0 {
 		return value, false
 	}
+	out = append(out, list[start:]...)
 	if len(out) == 0 {
 		return nil, true
 	}
 	return out, true
 }
 
+// The request builder owns the returned top-level map. Nested client data is
+// read-only; copy just the blocks or messages whose content changes.
 func cleanZCodeClientPrompt(body shared.M, protocol string) shared.M {
 	cleaner := &zcodePromptCleaner{}
+	out := make(shared.M, len(body))
+	maps.Copy(out, body)
+	field := "instructions"
 	if protocol == "anthropic" {
-		cleaned, changed := cleaner.content(body["system"])
-		if !changed {
-			return body
-		}
-		out := shared.Clone(body)
-		if cleaned == nil {
-			delete(out, "system")
-		} else {
-			out["system"] = cleaned
-		}
-		return out
+		field = "system"
 	}
-	out := shared.Clone(body)
-	if value, present := body["instructions"]; present && value != nil && shared.Truth(value) {
+	if value := body[field]; shared.Truth(value) {
 		if cleaned, changed := cleaner.content(value); changed {
 			if cleaned == nil {
-				delete(out, "instructions")
+				delete(out, field)
 			} else {
-				out["instructions"] = cleaned
+				out[field] = cleaned
 			}
 		}
 	}
-	field := "input"
+	if protocol == "anthropic" {
+		return out
+	}
+	field = "input"
 	if protocol == "chat" {
 		field = "messages"
 	}
-	list, ok := body[field].([]any)
-	if !ok {
-		return out
-	}
-	messages := make([]any, 0, len(list))
-	leading, changed := true, false
-	for _, item := range list {
+	list := shared.Arr(body[field])
+	messages := []any{}
+	start := 0
+	for i, item := range list {
 		message := shared.Obj(item)
 		role := shared.Str(message["role"])
-		if !leading || (role != "system" && role != "developer") {
-			leading = false
-			messages = append(messages, item)
-			continue
+		if role != "system" && role != "developer" {
+			break
 		}
 		cleaned, removed := cleaner.content(message["content"])
 		if !removed {
-			messages = append(messages, item)
 			continue
 		}
-		changed = true
+		messages = append(messages, list[start:i]...)
+		start = i + 1
 		if cleaned != nil {
-			copy := shared.Clone(message)
-			copy["content"] = cleaned
-			messages = append(messages, copy)
+			messages = append(messages, shared.Merge(message, shared.M{"content": cleaned}))
 		}
 	}
-	if changed {
-		out[field] = messages
+	if start != 0 {
+		out[field] = append(messages, list[start:]...)
 	}
 	return out
 }

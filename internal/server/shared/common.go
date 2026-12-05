@@ -89,26 +89,73 @@ func Num(v any) float64 {
 }
 
 func Integer(v any) int64 {
-	switch n := v.(type) {
-	case int64:
-		return n
-	case int:
-		return int64(n)
-	case json.Number:
-		if i, e := n.Int64(); e == nil {
-			return i
-		}
+	if i, ok := ExactInteger(v); ok {
+		return i
 	}
 	return int64(Num(v))
 }
 
-func IntegerInRange(v any, minimum, maximum float64) bool {
-	switch v.(type) {
-	case int, int64, float64, json.Number:
-		n := Num(v)
-		return n >= minimum && n <= maximum && n == math.Trunc(n)
+// ExactInteger accepts numeric values representable as int64 without rounding.
+func ExactInteger(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case float64:
+		if n >= math.MinInt64 && n < 1<<63 && n == math.Trunc(n) {
+			return int64(n), true
+		}
+	case json.Number:
+		return jsonInteger(n)
 	}
-	return false
+	return 0, false
+}
+
+// Keep JSON's decimal precision for integer fields, including integral values
+// written as 1.0 or 120e-1. Never allocate a buffer sized by the exponent.
+func jsonInteger(n json.Number) (int64, bool) {
+	if i, err := n.Int64(); err == nil {
+		return i, true
+	}
+	mantissa := n.String()
+	var exponent string
+	if at := strings.IndexAny(mantissa, "eE"); at >= 0 {
+		mantissa, exponent = mantissa[:at], mantissa[at+1:]
+	}
+	unsigned, negative := strings.CutPrefix(mantissa, "-")
+	whole, fraction, _ := strings.Cut(unsigned, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if digits == "" {
+		return 0, true
+	}
+	significant := strings.TrimRight(digits, "0")
+	if len(significant) > 19 {
+		return 0, false
+	}
+	var power int64
+	if exponent != "" {
+		var err error
+		if power, err = strconv.ParseInt(exponent, 10, 64); err != nil {
+			return 0, false
+		}
+	}
+	// At this exponent the last nonzero digit is in the units place.
+	units := int64(len(fraction) - (len(digits) - len(significant)))
+	if power < units || power > units+int64(19-len(significant)) {
+		return 0, false
+	}
+	integer := significant + strings.Repeat("0", int(power-units))
+	if negative {
+		integer = "-" + integer
+	}
+	i, err := strconv.ParseInt(integer, 10, 64)
+	return i, err == nil
+}
+
+func IntegerInRange(v any, minimum, maximum int64) bool {
+	i, ok := ExactInteger(v)
+	return ok && i >= minimum && i <= maximum
 }
 
 func Truth(v any) bool {

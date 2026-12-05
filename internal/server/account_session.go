@@ -23,6 +23,11 @@ func (a *App) sameLoginSession(left, right shared.M) bool {
 	return accountdata.LoginProvider(shared.Str(left["family"]), l) == accountdata.LoginProvider(shared.Str(right["family"]), r) && l["zcode_jwt"] == r["zcode_jwt"] && l["session_revision"] == r["session_revision"]
 }
 
+func sameAccountSnapshot(current, snapshot shared.M) bool {
+	return current != nil && snapshot != nil && current["id"] == snapshot["id"] &&
+		current["enc_tokens"] == snapshot["enc_tokens"] && current["device_mid"] == snapshot["device_mid"] && current["proxy_url"] == snapshot["proxy_url"]
+}
+
 // Serialize result application with credential replacement and disabling. An
 // old request must not mark a freshly authorized account as needing login.
 func (a *App) updateAccountStatusIfCurrent(snapshot, balance, fields shared.M) bool {
@@ -30,12 +35,13 @@ func (a *App) updateAccountStatusIfCurrent(snapshot, balance, fields shared.M) b
 	defer a.balances.applyMu.Unlock()
 	id := shared.Str(snapshot["id"])
 	current := a.account(id)
-	if current == nil || current["status"] == "disabled" || current["enc_tokens"] != snapshot["enc_tokens"] || current["device_mid"] != snapshot["device_mid"] || current["proxy_url"] != snapshot["proxy_url"] || balance != nil && !a.balanceResultCurrent(current, balance) {
+	if !sameAccountSnapshot(current, snapshot) || current["status"] == "disabled" || balance != nil && !a.canApplyBalanceLocked(current, balance) {
 		return false
 	}
 	if err := a.persistAccountFields(id, fields); err != nil {
 		return false
 	}
+	a.balances.markAppliedLocked(id, balance)
 	if fields["status"] == "needs_relogin" || fields["status"] == "web_only" {
 		a.invalidateBalanceLocked(id)
 	}
@@ -147,7 +153,9 @@ func (a *App) verifyImportedAccount(ctx context.Context, account shared.M) share
 		}
 	}
 	result["id"] = id
-	a.scheduleNext(id, time.Second)
+	if err != nil || result["status"] == "web_only" {
+		a.scheduleNext(id, time.Second)
+	}
 	return result
 }
 

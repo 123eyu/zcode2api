@@ -4,9 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"strings"
+	"time"
+	"zcode2api/internal/server/fault"
 	"zcode2api/internal/server/shared"
 	"zcode2api/internal/server/storage"
 )
+
+func gatewayStorageUnavailable(message string) *fault.Failure {
+	return &fault.Failure{Kind: "exhausted", Code: "gateway_storage_unavailable", Message: message, RetryAfter: time.Second, LocalOnly: true}
+}
 
 func (a *App) rows(q string, args ...any) []any {
 	return a.rowsContext(context.Background(), q, args...)
@@ -47,8 +53,10 @@ func (a *App) setting(k string, d any) any {
 	return shared.Parse(r["v"], d)
 }
 
+const upsertSettingSQL = "INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v WHERE settings.v IS NOT excluded.v"
+
 func (a *App) setSetting(k string, v any) error {
-	return a.exec("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v WHERE settings.v IS NOT excluded.v", k, shared.JSON(v))
+	return a.exec(upsertSettingSQL, k, shared.JSON(v))
 }
 
 func updateFields(db storage.Executor, table, id string, fields shared.M, allowed string) (sql.Result, error) {

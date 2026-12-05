@@ -2,6 +2,7 @@ package account
 
 import (
 	"encoding/base64"
+	"slices"
 	"strings"
 	"zcode2api/internal/server/shared"
 )
@@ -63,9 +64,36 @@ func LiveBalances(data shared.M, now int64) []any {
 }
 
 func RemainingBalance(data shared.M, now int64) float64 {
+	return RemainingForModel(data, "", now)
+}
+
+// Older buckets advertise a display name instead of explicit model capabilities.
+func BucketModels(bucket shared.M) []string {
+	var models []string
+	for _, capability := range shared.Arr(bucket["capabilities"]) {
+		if name, ok := strings.CutPrefix(shared.Str(capability), "model:"); ok && name != "" {
+			models = append(models, name)
+		}
+	}
+	if len(models) == 0 {
+		if name := shared.Str(bucket["show_name"]); name != "" {
+			models = append(models, name)
+		}
+	}
+	return models
+}
+
+func RemainingForModel(data shared.M, model string, now int64) float64 {
 	remaining := float64(0)
 	for _, value := range LiveBalances(data, now) {
-		remaining += shared.Num(shared.Obj(value)["remaining_units"])
+		bucket := shared.Obj(value)
+		if model != "" {
+			models := BucketModels(bucket)
+			if len(models) > 0 && !slices.ContainsFunc(models, func(name string) bool { return strings.EqualFold(name, model) }) {
+				continue
+			}
+		}
+		remaining += shared.Num(bucket["remaining_units"])
 	}
 	return remaining
 }

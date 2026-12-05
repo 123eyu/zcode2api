@@ -15,7 +15,7 @@ import (
 const MaxUsageLogRetentionDays = (1<<63 - 1) / int64(24*time.Hour)
 
 func ValidUsageLogRetentionDays(value any) bool {
-	return shared.IntegerInRange(value, 1, float64(MaxUsageLogRetentionDays))
+	return shared.IntegerInRange(value, 1, MaxUsageLogRetentionDays)
 }
 
 func GitHubUpdateMirror(value any) (string, error) {
@@ -126,47 +126,78 @@ func ValidateSettings(b shared.M) error {
 			}
 		}
 	}
+	for name, value := range shared.Obj(b["aliases"]) {
+		id := wire.CanonicalModel(shared.Str(value))
+		if id == "" {
+			return fmt.Errorf("别名 %q 的目标模型不受支持", name)
+		}
+		if model := wire.CanonicalModel(name); model != "" && model != id {
+			return fmt.Errorf("%s 只能映射到同名上游模型", name)
+		}
+	}
 	return nil
 }
 
 func ValidLevel(s string) bool { return s == "low" || s == "high" || s == "max" }
 
-func Effort(b shared.M) string {
-	raw := shared.First(b["reasoning_effort"], b["thinking_level"], b["reasoningLevel"], shared.Obj(b["output_config"])["effort"])
-	if raw == nil {
-		if s, ok := b["reasoning"].(string); ok {
-			raw = s
-		} else {
-			raw = shared.Obj(b["reasoning"])["effort"]
+func thinkingOff(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return !v
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "none", "disabled", "off", "false":
+			return true
 		}
 	}
+	return false
+}
+
+func Effort(b shared.M) (string, error) {
+	reasoningOptions := shared.Obj(b["reasoning"])
+	reasoning := reasoningOptions["effort"]
+	if s, ok := b["reasoning"].(string); ok {
+		reasoning = s
+	}
+	thinking := shared.Obj(b["thinking"])
+	for _, value := range []any{thinking["type"], thinking["enabled"], b["thinking"], b["enable_thinking"], b["reasoning"], reasoningOptions["enabled"]} {
+		if thinkingOff(value) {
+			return "none", nil
+		}
+	}
+	shorthand, _ := b["thinking"].(string)
+	levels := []any{shared.Obj(b["output_config"])["effort"], b["reasoning_effort"], b["thinking_level"], b["reasoningLevel"], reasoning}
+	if shorthand != "" {
+		levels = append(levels, shorthand)
+	}
+	// A second spelling of effort must not mask an explicit request to turn thinking off.
+	for _, value := range levels {
+		if thinkingOff(value) {
+			return "none", nil
+		}
+	}
+	raw := shared.First(levels...)
 	if raw == nil {
-		if s, ok := b["thinking"].(string); ok {
-			raw = s
-		} else {
-			t := shared.Obj(b["thinking"])
-			switch shared.Str(t["type"]) {
-			case "disabled":
-				return "low"
-			case "enabled", "adaptive":
-				n := shared.Num(t["budget_tokens"])
-				if n >= 24000 {
-					return "max"
-				}
-				if n >= 8000 || n == 0 {
-					return "high"
-				}
-				return "low"
+		switch shared.Str(thinking["type"]) {
+		case "enabled", "adaptive":
+			n := shared.Num(thinking["budget_tokens"])
+			if n >= 24000 {
+				return "max", nil
 			}
+			if n >= 8000 || n == 0 {
+				return "high", nil
+			}
+			return "low", nil
 		}
+		return "", nil
 	}
-	switch shared.Lower(raw) {
-	case "low", "minimal", "off", "disabled", "none":
-		return "low"
+	switch strings.TrimSpace(shared.Lower(raw)) {
+	case "low", "minimal":
+		return "low", nil
 	case "max", "xhigh":
-		return "max"
+		return "max", nil
 	case "high", "medium", "default", "enabled":
-		return "high"
+		return "high", nil
 	}
-	return ""
+	return "", fmt.Errorf("无法识别请求的思考档位，可使用 low、high、max 或 none")
 }

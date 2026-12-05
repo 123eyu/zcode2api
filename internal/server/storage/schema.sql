@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS usage_log (
   reasoning_level TEXT,
   stream INTEGER,
   attempt_count INTEGER DEFAULT 1,
+  attempt_usage TEXT, -- 每次上游尝试实际报告的用量，按发送顺序排列
   rotated_accounts TEXT,
   status TEXT NOT NULL,
   error_code TEXT,
@@ -58,7 +59,7 @@ CREATE TABLE IF NOT EXISTS usage_log (
   error_detail TEXT, -- 原始错误、上游响应与追踪信息 JSON
   ttft_ms INTEGER,
   total_ms INTEGER,
-  tokens_in INTEGER, tokens_out INTEGER, tokens_reasoning INTEGER,
+  tokens_in INTEGER, tokens_out INTEGER, tokens_reasoning INTEGER, tokens_total INTEGER,
   cache_read INTEGER, cache_write INTEGER,
   prompt_hash TEXT
 );

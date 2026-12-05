@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"io"
 	"io/fs"
 	"log"
@@ -28,6 +29,11 @@ type accountState struct {
 	BusyProbe       bool
 	BusyBackoffStep int
 	QuotaExhausted  bool
+	exhaustedModels map[string]bool
+}
+
+func (s *accountState) quotaBlocked(model string) bool {
+	return s.QuotaExhausted || s.exhaustedModels[strings.ToLower(model)]
 }
 
 type profileEntry struct {
@@ -46,7 +52,7 @@ type App struct {
 	logfile               *os.File
 	web                   fs.FS
 	configMu              sync.RWMutex
-	cfg                   shared.M
+	cfg, overrides        shared.M // Effective settings and persisted overrides are published together.
 	mu                    sync.Mutex
 	states                map[string]*accountState
 	upstreamCooldowns     map[string]*upstreamCooldown
@@ -145,42 +151,9 @@ func New(root, data string, web fs.FS, buildVersion string) (*App, error) {
 		proxyHealthReschedule: make(chan struct{}, 1),
 	}
 	a.balances.slots = make(chan struct{}, shared.AccountOperationConcurrency)
-	saved := shared.Obj(a.setting("config_overrides", shared.M{}))
-	migrateBalancePoll := !shared.Truth(a.setting("balance_poll_30s_migrated", false))
-	clean := settings.KnownConfig(cfg, saved)
-	if !settings.ValidUsageLogRetentionDays(cfg["usage_log_retention_days"]) {
-		cfg["usage_log_retention_days"] = settings.DefaultUsageLogRetentionDays
-	}
-	if v, present := clean["usage_log_retention_days"]; present && !settings.ValidUsageLogRetentionDays(v) {
-		delete(clean, "usage_log_retention_days")
-	}
-	settings.MigrateTemplateSettings(clean)
-	for k, v := range clean {
-		a.cfg[k] = settings.MergeOverride(k, cfg[k], v)
-	}
-	// Migrate the previous five-second default once. Preserve custom intervals
-	// and allow later explicit edits, including opting back into five seconds.
-	if migrateBalancePoll && shared.Num(a.cfg["poll_interval_sec"]) == 5 {
-		a.cfg["poll_interval_sec"] = settings.DefaultBalancePollInterval
-		clean["poll_interval_sec"] = settings.DefaultBalancePollInterval
-	}
-	if shared.Num(a.cfg["poll_concurrency"]) > shared.AccountOperationConcurrency {
-		a.cfg["poll_concurrency"] = shared.AccountOperationConcurrency
-		if _, present := clean["poll_concurrency"]; present {
-			clean["poll_concurrency"] = shared.AccountOperationConcurrency
-		}
-	}
-	if shared.JSON(clean) != shared.JSON(saved) {
-		if e = a.setSetting("config_overrides", clean); e != nil {
-			a.Close()
-			return nil, e
-		}
-	}
-	if migrateBalancePoll {
-		if e = a.setSetting("balance_poll_30s_migrated", true); e != nil {
-			a.Close()
-			return nil, e
-		}
+	if e = a.loadConfigOverrides(); e != nil {
+		a.Close()
+		return nil, e
 	}
 	if e = a.ensureGroups(); e != nil {
 		a.Close()
@@ -190,6 +163,75 @@ func New(root, data string, web fs.FS, buildVersion string) (*App, error) {
 	a.restoreUpstreamCooldowns()
 	a.background(a.runAccountQueue)
 	return a, nil
+}
+
+func (a *App) loadConfigOverrides() error {
+	tx, err := a.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := storage.Query(tx, "SELECT k,v FROM settings WHERE k IN ('config_overrides','retry','balance_poll_30s_migrated')")
+	if err != nil {
+		return err
+	}
+	values := shared.M{}
+	for _, value := range rows {
+		row := shared.Obj(value)
+		values[shared.Str(row["k"])] = shared.Parse(row["v"], nil)
+	}
+	cfg := shared.Clone(a.cfg)
+	saved := shared.Obj(values["config_overrides"])
+	migrateBalancePoll := !shared.Truth(values["balance_poll_30s_migrated"])
+	clean := settings.KnownConfig(cfg, saved)
+	// The old retry row overrode individual fields even when the console had
+	// saved a different value. Persist only those fields so file defaults stay live.
+	legacy, hasLegacy := values["retry"]
+	if retry := settings.KnownConfig(shared.Obj(cfg["retry"]), shared.Obj(legacy)); len(retry) > 0 {
+		clean["retry"] = shared.Merge(shared.Obj(clean["retry"]), retry)
+	}
+	if !settings.ValidUsageLogRetentionDays(cfg["usage_log_retention_days"]) {
+		cfg["usage_log_retention_days"] = settings.DefaultUsageLogRetentionDays
+	}
+	if v, present := clean["usage_log_retention_days"]; present && !settings.ValidUsageLogRetentionDays(v) {
+		delete(clean, "usage_log_retention_days")
+	}
+	settings.MigrateTemplateSettings(clean)
+	for k, v := range clean {
+		cfg[k] = settings.MergeOverride(k, cfg[k], v)
+	}
+	// Migrate the previous five-second default once. Preserve custom intervals
+	// and allow later explicit edits, including opting back into five seconds.
+	if migrateBalancePoll && shared.Num(cfg["poll_interval_sec"]) == 5 {
+		cfg["poll_interval_sec"] = settings.DefaultBalancePollInterval
+		clean["poll_interval_sec"] = settings.DefaultBalancePollInterval
+	}
+	if shared.Num(cfg["poll_concurrency"]) > shared.AccountOperationConcurrency {
+		cfg["poll_concurrency"] = shared.AccountOperationConcurrency
+		if _, present := clean["poll_concurrency"]; present {
+			clean["poll_concurrency"] = shared.AccountOperationConcurrency
+		}
+	}
+	if shared.JSON(clean) != shared.JSON(saved) {
+		if _, err := tx.Exec(upsertSettingSQL, "config_overrides", shared.JSON(clean)); err != nil {
+			return err
+		}
+	}
+	if hasLegacy {
+		if _, err := tx.Exec("DELETE FROM settings WHERE k='retry'"); err != nil {
+			return err
+		}
+	}
+	if migrateBalancePoll {
+		if _, err := tx.Exec(upsertSettingSQL, "balance_poll_30s_migrated", "true"); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	a.cfg, a.overrides = cfg, clean
+	return nil
 }
 
 func (a *App) config(keys ...string) shared.M {
@@ -307,9 +349,22 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func readBody(w http.ResponseWriter, r *http.Request) (shared.M, error) {
 	defer r.Body.Close()
-	b, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
-	if e != nil {
-		return nil, &fault.Failure{Status: 413, Kind: "invalid", Code: "body_too_large", Message: "请求体超过限制"}
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		var networkError net.Error
+		transportError := errors.As(err, &networkError) || errors.Is(err, io.ErrUnexpectedEOF)
+		switch {
+		case errors.As(err, &tooLarge):
+			return nil, &fault.Failure{Status: http.StatusRequestEntityTooLarge, Kind: "invalid", Code: "body_too_large", Message: "请求体超过限制", LocalOnly: true}
+		case networkError != nil && networkError.Timeout() || r.Context().Err() == context.DeadlineExceeded:
+			return nil, &fault.Failure{Status: http.StatusRequestTimeout, Kind: "invalid", Code: "request_body_timeout", Message: "读取请求体超时", LocalOnly: true}
+		// net/http also cancels the context on a connection read error.
+		case errors.Is(err, context.Canceled) || r.Context().Err() == context.Canceled && !transportError:
+			return nil, &fault.Failure{Status: 499, Kind: "canceled", Code: "canceled", Message: "请求已取消", LocalOnly: true}
+		default:
+			return nil, &fault.Failure{Status: http.StatusBadRequest, Kind: "invalid", Code: "request_body_read_error", Message: "未能完整读取请求体", LocalOnly: true}
+		}
 	}
 	body := string(b)
 	if strings.TrimSpace(body) == "" {

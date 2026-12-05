@@ -20,7 +20,7 @@ type responseStore struct {
 
 type responseEntry struct {
 	Key             string
-	Affinity        string
+	SessionID       string
 	InstructionMode string
 	History         *responseHistory
 	Tools           *responseToolSet
@@ -125,7 +125,8 @@ func (s *responseStore) forgetLocked(id string) {
 	}
 }
 
-func (s *responseStore) remember(entry responseEntry, parent *responseHistory, input []any, assistant any) {
+// An empty reason means the response is available for continuation.
+func (s *responseStore) remember(entry responseEntry, parent *responseHistory, input []any, assistant any) string {
 	items := make([]any, 0, len(input)+1)
 	items = append(items, input...)
 	if assistant != nil {
@@ -139,14 +140,14 @@ func (s *responseStore) remember(entry responseEntry, parent *responseHistory, i
 		history.count += parent.count
 		history.totalBytes += parent.totalBytes
 	}
-	entry.Bytes = len(shared.JSON(entry.Response)) + len(entry.Affinity) + len(entry.InstructionMode)
+	entry.Bytes = len(shared.JSON(entry.Response)) + len(entry.SessionID) + len(entry.InstructionMode)
 	toolBytes := 0
 	if entry.Tools != nil {
 		entry.Bytes += len(shared.JSON(entry.ToolOptions))
 		toolBytes = entry.Tools.bytes
 	}
 	if entry.Bytes+history.totalBytes+toolBytes > maxResponseBytes {
-		return
+		return "response_history_too_large"
 	}
 	entry.History = history
 	id := shared.Str(entry.Response["id"])
@@ -176,4 +177,5 @@ func (s *responseStore) remember(entry responseEntry, parent *responseHistory, i
 	for len(s.entries) > maxStoredResponses || s.bytes > maxResponseBytes {
 		s.forgetLocked(s.order[0])
 	}
+	return ""
 }

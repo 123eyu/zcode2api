@@ -11,10 +11,14 @@ import (
 )
 
 const (
+	// Older rows only stored input and output. New rows also preserve explicit provider totals.
+	summedUsageTokens  = "COALESCE(SUM(COALESCE(tokens_total,COALESCE(tokens_in,0)+COALESCE(tokens_out,0))),0)"
 	logPageSize        = 20
 	usageLogTable      = "usage_log u"
 	usageLogWithLabels = usageLogTable + " LEFT JOIN keys k ON k.id=u.key_id LEFT JOIN accounts a ON a.id=u.account_id"
 	usageLogColumns    = "u.*,k.name key_name,a.label account_label"
+	// Historical unclassified failures belong to the same filter and summary.
+	failedLogStatus = "COALESCE(u.status,'') NOT IN ('success','busy','canceled','incomplete')"
 )
 
 func (a *App) startUsageLogCleanup() {
@@ -79,6 +83,7 @@ func publicUsageLogs(rows []any) []any {
 	for _, v := range rows {
 		m := shared.Obj(v)
 		m["timings"] = shared.Parse(m["timings"], nil)
+		m["attempt_usage"] = shared.Parse(m["attempt_usage"], nil)
 		m["error_detail"] = shared.Parse(m["error_detail"], nil)
 		if m["status"] == "success" && shared.Str(m["error_code"]) == "" && shared.Str(m["error_message"]) == "" &&
 			m["ttft_ms"] != nil && m["tokens_in"] != nil && m["tokens_out"] != nil && shared.Num(m["tokens_in"]) == 0 && shared.Num(m["tokens_out"]) == 0 {
@@ -102,6 +107,24 @@ func publicUsageLogs(rows []any) []any {
 	return rows
 }
 
+// Settlement precedes slot release. Delivery and history storage can take
+// longer, so finish the same row after the terminal response write returns.
+func (a *App) finishUsageTiming(requestID string, timing *requestTiming, storageReason string) {
+	total := time.Since(timing.start).Milliseconds()
+	if timing.logID == 0 || total == timing.loggedMS && storageReason == "" {
+		return
+	}
+	query := "UPDATE usage_log SET total_ms=?,timings=json_set(timings,'$.total_ms',?)"
+	args := []any{total, total}
+	if storageReason != "" {
+		query += ",error_detail=json_set(COALESCE(error_detail,'{}'),'$.response_storage_error',?)"
+		args = append(args, storageReason)
+	}
+	if _, err := a.db.Exec(query+" WHERE id=? AND request_id=?", append(args, timing.logID, requestID)...); err != nil {
+		a.log.Printf("更新请求 %s 的终态诊断失败: %v", requestID, err)
+	}
+}
+
 type logSelection struct {
 	conditions []string
 	args       []any
@@ -112,7 +135,27 @@ func (s *logSelection) add(condition string, args ...any) {
 	s.args = append(s.args, args...)
 }
 
-func (s logSelection) where() string { return " WHERE " + strings.Join(s.conditions, " AND ") }
+func (s *logSelection) filterStatus(status string) error {
+	switch status {
+	case "", "all":
+	case "failed", "error":
+		s.add(failedLogStatus)
+	case "non_success":
+		s.add("(COALESCE(u.status,'')<>'success' OR COALESCE(u.error_code,'')<>'')")
+	case "success", "busy", "canceled", "incomplete":
+		s.add("u.status=?", status)
+	default:
+		return fmt.Errorf("调用状态无效")
+	}
+	return nil
+}
+
+func (s logSelection) where() string {
+	if len(s.conditions) == 0 {
+		return ""
+	}
+	return " WHERE " + strings.Join(s.conditions, " AND ")
+}
 
 func logInteger(r *http.Request, name string, fallback int64) (int64, error) {
 	raw := r.URL.Query().Get(name)
@@ -190,16 +233,8 @@ func (a *App) pagedUsageLogs(r *http.Request) (any, int, error) {
 			s.add(column+"=?", value)
 		}
 	}
-	switch status := q.Get("status"); status {
-	case "", "all":
-	case "failed", "error":
-		s.add("COALESCE(u.status,'') NOT IN ('success','busy','canceled')")
-	case "non_success":
-		s.add("(COALESCE(u.status,'')<>'success' OR COALESCE(u.error_code,'')<>'')")
-	case "success", "busy", "canceled":
-		s.add("u.status=?", status)
-	default:
-		return bad(fmt.Errorf("调用状态无效"))
+	if err := s.filterStatus(q.Get("status")); err != nil {
+		return bad(err)
 	}
 	exact("model", "u.model")
 	exact("account", "u.account_id")
@@ -268,7 +303,12 @@ func (a *App) pagedUsageLogs(r *http.Request) (any, int, error) {
 		s.add("("+strings.Join(parts, " OR ")+")", args...)
 	}
 	where := s.where()
-	const aggregate = "COUNT(*) total,COALESCE(SUM(u.status='success'),0) success,COALESCE(SUM(u.status='busy'),0) busy,COALESCE(SUM(u.status='canceled'),0) canceled,COALESCE(SUM(COALESCE(u.status,'') NOT IN ('success','busy','canceled')),0) failed,COALESCE(SUM(COALESCE(u.tokens_in,0)+COALESCE(u.tokens_out,0)),0) tokens,COUNT(u.ttft_ms) ttft_count"
+	const aggregate = `COUNT(*) total,
+		COALESCE(SUM(u.status='success'),0) success,
+		COALESCE(SUM(u.status='busy'),0) busy,
+		COALESCE(SUM(u.status='canceled'),0) canceled,
+		COALESCE(SUM(u.status='incomplete'),0) incomplete,
+		COALESCE(SUM(` + failedLogStatus + `),0) failed,` + summedUsageTokens + " tokens,COUNT(u.ttft_ms) ttft_count"
 	summary := firstRow(readRows("SELECT "+aggregate+" FROM "+summaryFrom+where, s.args...))
 	total := shared.Integer(summary["total"])
 	pages := max(int64(1), (total+logPageSize-1)/logPageSize)

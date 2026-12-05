@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 	accountdata "zcode2api/internal/server/account"
@@ -62,14 +63,25 @@ func (a *App) invalidateBalance(id string) {
 	a.invalidateBalanceLocked(id)
 }
 
-func (a *App) markQuotaExhausted(id string) {
+func (a *App) markQuotaExhausted(snapshot shared.M, model string) bool {
 	a.balances.applyMu.Lock()
 	defer a.balances.applyMu.Unlock()
+	id := shared.Str(snapshot["id"])
+	if current := a.account(id); !sameAccountSnapshot(current, snapshot) || current["status"] != "active" {
+		return false
+	}
 	// A balance query started before this refusal must not unblock the account.
 	a.invalidateBalanceLocked(id)
 	a.mu.Lock()
-	a.state(id).QuotaExhausted = true
+	s := a.state(id)
+	// Until fresh balance data arrives the scope of the refusal is unknown.
+	s.QuotaExhausted = true
+	if s.exhaustedModels == nil {
+		s.exhaustedModels = make(map[string]bool)
+	}
+	s.exhaustedModels[strings.ToLower(model)] = true
 	a.mu.Unlock()
+	return true
 }
 
 // The caller holds applyMu across any credential/status update as well, so an
@@ -97,8 +109,19 @@ func (a *App) balanceResultCurrent(r, result shared.M) bool {
 	return shared.Integer(result["_balance_generation"]) == int64(a.balances.generations[shared.Str(r["id"])])
 }
 
-func (a *App) fetchBalance(ctx context.Context, r shared.M) (shared.M, error) {
-	return a.sharedBalance(ctx, r, false)
+// All balance-derived state changes are ordered under applyMu, including failures.
+func (a *App) canApplyBalanceLocked(account, result shared.M) bool {
+	sequence := uint64(shared.Integer(result["_balance_sequence"]))
+	return (sequence == 0 || sequence >= a.balances.applied[shared.Str(account["id"])]) && a.balanceResultCurrent(account, result)
+}
+
+func (m *balanceManager) markAppliedLocked(id string, result shared.M) {
+	if sequence := uint64(shared.Integer(result["_balance_sequence"])); sequence > 0 {
+		if m.applied == nil {
+			m.applied = make(map[string]uint64)
+		}
+		m.applied[id] = sequence
+	}
 }
 
 // Explicit refreshes bypass the short success cache, but can still join a
@@ -143,8 +166,10 @@ func (a *App) sharedBalance(ctx context.Context, r shared.M, fresh bool) (shared
 			manager.mu.Lock()
 			if current == nil || currentScope != scope || manager.generations[id] != generation {
 				err = &fault.Failure{Kind: "canceled", Code: "balance_context_changed", Message: "余额查询期间账号或额度已更新，请重新刷新", Retryable: true}
-			}
-			if err == nil {
+			} else {
+				if result == nil {
+					result = shared.M{}
+				}
 				result["_balance_scope"], result["_balance_generation"] = scope, generation
 				manager.sequence++
 				result["_balance_sequence"] = manager.sequence
@@ -163,6 +188,8 @@ func (a *App) sharedBalance(ctx context.Context, r shared.M, fresh bool) (shared
 						}
 					}
 					manager.cache[id] = balanceCacheEntry{scope: scope, generation: generation, until: time.Now().Add(balanceCacheTTL), result: result}
+				} else if cached := manager.cache[id]; cached.scope == scope && cached.generation == generation && requestCtx.Err() == nil {
+					delete(manager.cache, id)
 				}
 			}
 			close(flight.done)
@@ -195,9 +222,9 @@ func (a *App) sharedBalance(ctx context.Context, r shared.M, fresh bool) (shared
 			var failure *fault.Failure
 			if errors.As(err, &failure) {
 				copy := *failure
-				return nil, &copy
+				return shared.Clone(result), &copy
 			}
-			return nil, err
+			return shared.Clone(result), err
 		}
 		if !a.balanceResultCurrent(a.account(id), result) {
 			return nil, &fault.Failure{Kind: "canceled", Code: "balance_context_changed", Message: "余额查询结果已失效，请重新刷新", Retryable: true}
